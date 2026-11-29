@@ -19,6 +19,9 @@
 .equ SYS_BLK_READ,     9
 .equ SYS_BLK_WRITE,    10
 .equ SYS_GETC,         11
+.equ SYS_CREATE,       12
+.equ SYS_FD_WRITE,     13
+.equ SYS_UNLINK,       14
 .equ SYS_GETPID,       15
 .equ SYS_SPAWN,        16
 .equ SYS_WAIT,         17
@@ -27,6 +30,9 @@
 .equ SYS_READ_MAX,     4096
 .equ FD_MAX,           4
 .equ FD_ENTRY_SIZE,    24
+.equ FD_RAMFS,         1
+.equ FD_DISK_RO,       2
+.equ FD_DISK_RW,       3
 
 .section .text, "ax"
 .global user_exec
@@ -181,6 +187,12 @@ syscall_dispatch:
     b.eq .Lsys_blk
     cmp x8, #SYS_GETC
     b.eq .Lsys_getc
+    cmp x8, #SYS_CREATE
+    b.eq .Lsys_create
+    cmp x8, #SYS_FD_WRITE
+    b.eq .Lsys_fd_write
+    cmp x8, #SYS_UNLINK
+    b.eq .Lsys_unlink
     cmp x8, #SYS_GETPID
     b.eq .Lsys_getpid
     cmp x8, #SYS_SPAWN
@@ -274,41 +286,79 @@ syscall_dispatch:
     bl .Lvalidate_user_path
     cbnz x0, .Lsys_invalid
 
+    mov x0, x22
+    bl .Lfind_free_fd
+    tbnz x0, #63, .Lsys_invalid
+    mov x21, x0
+
+    mov x0, x20
+    bl .Lparse_disk_prefix
+    cbnz x0, .Lopen_disk
+
     mov x0, x20
     bl ramfs_lookup
     cbz x0, .Lsys_invalid
-    mov x21, x0
+    mov x2, #FD_RAMFS
+    b .Lopen_commit
 
+.Lopen_disk:
+    bl diskfs_lookup
+    tbnz x0, #63, .Lsys_invalid
+    mov x2, #FD_DISK_RO
+
+.Lopen_commit:
+    add x3, x21, x21, lsl #1
+    lsl x3, x3, #3
     add x1, x22, #TCB_FD_TABLE
-    mov x0, #0
-.Lopen_find_fd:
-    ldr x2, [x1, #0]
-    cbz x2, .Lopen_alloc_fd
-    add x1, x1, #FD_ENTRY_SIZE
-    add x0, x0, #1
-    cmp x0, #FD_MAX
-    b.lo .Lopen_find_fd
-    b .Lsys_invalid
-
-.Lopen_alloc_fd:
-    mov x2, #1
+    add x1, x1, x3
     str x2, [x1, #0]
-    str x21, [x1, #8]
+    str x0, [x1, #8]
     str xzr, [x1, #16]
-    str x0, [x19, #0]
+    str x21, [x19, #0]
     b .Lsys_done
 
-.Lsys_read:
+.Lsys_create:
+    ldp x20, x21, [x19, #0]
+    mov x0, x20
+    bl .Lvalidate_user_path
+    cbnz x0, .Lsys_invalid
+    mov x0, x20
+    bl .Lparse_disk_prefix
+    cbz x0, .Lsys_invalid
+    mov x20, x0
+
+    mov x0, x22
+    bl .Lfind_free_fd
+    tbnz x0, #63, .Lsys_invalid
+    mov x23, x0
+
+    mov x0, x20
+    mov x1, x21
+    bl diskfs_create
+    tbnz x0, #63, .Lsys_invalid
+
+    add x3, x23, x23, lsl #1
+    lsl x3, x3, #3
+    add x1, x22, #TCB_FD_TABLE
+    add x1, x1, x3
+    mov x2, #FD_DISK_RW
+    str x2, [x1, #0]
+    str x0, [x1, #8]
+    str xzr, [x1, #16]
+    str x23, [x19, #0]
+    b .Lsys_done
+
+.Lsys_fd_write:
     ldp x0, x1, [x19, #0]
     ldr x2, [x19, #16]
     cmp x0, #FD_MAX
     b.hs .Lsys_invalid
     add x3, x0, x0, lsl #1
-    lsl x3, x3, #3 // fd * 24
-    add x4, x22, #TCB_FD_TABLE
-    add x4, x4, x3
-    ldr x5, [x4, #0]
-    cmp x5, #1
+    lsl x3, x3, #3
+    add x20, x22, #TCB_FD_TABLE
+    add x20, x20, x3
+    ldr x5, [x20, #0]
+    cmp x5, #FD_DISK_RW
     b.ne .Lsys_invalid
 
     cmp x1, x23
@@ -322,15 +372,64 @@ syscall_dispatch:
     cmp x5, x24
     b.hi .Lsys_invalid
 
-    ldr x5, [x4, #8]  // entry_ptr
-    ldr x6, [x4, #16] // offset
-    ldr x7, [x5, #16] // entry->size
+    mov x3, x2
+    mov x2, x1
+    ldp x0, x1, [x20, #8]
+    bl diskfs_write
+    tbnz x0, #63, .Lsys_invalid
+    ldr x1, [x20, #16]
+    add x1, x1, x0
+    str x1, [x20, #16]
+    str x0, [x19, #0]
+    b .Lsys_done
+
+.Lsys_unlink:
+    ldr x20, [x19, #0]
+    mov x0, x20
+    bl .Lvalidate_user_path
+    cbnz x0, .Lsys_invalid
+    mov x0, x20
+    bl .Lparse_disk_prefix
+    cbz x0, .Lsys_invalid
+    bl diskfs_unlink
+    str x0, [x19, #0]
+    b .Lsys_done
+
+.Lsys_read:
+    ldp x0, x1, [x19, #0]
+    ldr x2, [x19, #16]
+    cmp x0, #FD_MAX
+    b.hs .Lsys_invalid
+    add x3, x0, x0, lsl #1
+    lsl x3, x3, #3 // fd * 24
+    add x20, x22, #TCB_FD_TABLE
+    add x20, x20, x3
+    ldr x5, [x20, #0]
+    cbz x5, .Lsys_invalid
+
+    cmp x1, x23
+    b.lo .Lsys_invalid
+    cmp x1, x24
+    b.hs .Lsys_invalid
+    cmp x2, #SYS_READ_MAX
+    b.hi .Lsys_invalid
+    adds x6, x1, x2
+    b.cs .Lsys_invalid
+    cmp x6, x24
+    b.hi .Lsys_invalid
+
+    cmp x5, #FD_RAMFS
+    b.ne .Lread_disk
+
+    ldr x5, [x20, #8]  // entry_ptr
+    ldr x6, [x20, #16] // offset
+    ldr x7, [x5, #16]  // entry->size
     cmp x6, x7
     b.hs .Lread_eof
     sub x7, x7, x6
     cmp x2, x7
     csel x0, x2, x7, lo
-    ldr x5, [x5, #8]  // entry->data_ptr
+    ldr x5, [x5, #8]   // entry->data_ptr
     add x5, x5, x6
     mov x7, x0
 .Lread_copy:
@@ -341,11 +440,23 @@ syscall_dispatch:
     b .Lread_copy
 .Lread_done:
     add x6, x6, x0
-    str x6, [x4, #16]
+    str x6, [x20, #16]
     str x0, [x19, #0]
     b .Lsys_done
 .Lread_eof:
     str xzr, [x19, #0]
+    b .Lsys_done
+
+.Lread_disk:
+    mov x3, x2
+    mov x2, x1
+    ldp x0, x1, [x20, #8]
+    bl diskfs_read
+    tbnz x0, #63, .Lsys_invalid
+    ldr x1, [x20, #16]
+    add x1, x1, x0
+    str x1, [x20, #16]
+    str x0, [x19, #0]
     b .Lsys_done
 
 .Lsys_close:
@@ -373,6 +484,9 @@ syscall_dispatch:
     bl .Lvalidate_user_path
     cbnz x0, .Lsys_invalid
     mov x0, x20
+    bl .Lparse_disk_prefix
+    cbnz x0, .Lspawn_disk
+    mov x0, x20
     bl ramfs_lookup
     cbz x0, .Lsys_invalid
     ldr x1, [x0, #24]
@@ -382,6 +496,13 @@ syscall_dispatch:
     mov x0, x20
     mov w3, #3
     bl user_spawn_image
+    str x0, [x19, #0]
+    b .Lsys_done
+.Lspawn_disk:
+    mov w1, #1
+    mov w2, #3
+    bl user_exec_disk
+    tbnz x0, #63, .Lsys_invalid
     str x0, [x19, #0]
     b .Lsys_done
 
@@ -435,6 +556,47 @@ syscall_dispatch:
     mov x0, #-1
     ret
 .Lpath_ok:
+    mov x0, #0
+    ret
+
+// ABI: TCB pointer in x0. Returns lowest free FD index (0..3) or -1 in x0. Clobbers x1–x2 and NZCV.
+.Lfind_free_fd:
+    add x1, x0, #TCB_FD_TABLE
+    mov x0, #0
+.Lffd_loop:
+    ldr x2, [x1, #0]
+    cbz x2, .Lffd_ok
+    add x1, x1, #FD_ENTRY_SIZE
+    add x0, x0, #1
+    cmp x0, #FD_MAX
+    b.lo .Lffd_loop
+    mov x0, #-1
+.Lffd_ok:
+    ret
+
+// ABI: NUL-terminated path in x0. Returns pointer past "/disk/" in x0 or 0 if unprefixed. Clobbers x1 and NZCV.
+.Lparse_disk_prefix:
+    ldrb w1, [x0, #0]
+    cmp w1, #'/'
+    b.ne .Lnot_disk
+    ldrb w1, [x0, #1]
+    cmp w1, #'d'
+    b.ne .Lnot_disk
+    ldrb w1, [x0, #2]
+    cmp w1, #'i'
+    b.ne .Lnot_disk
+    ldrb w1, [x0, #3]
+    cmp w1, #'s'
+    b.ne .Lnot_disk
+    ldrb w1, [x0, #4]
+    cmp w1, #'k'
+    b.ne .Lnot_disk
+    ldrb w1, [x0, #5]
+    cmp w1, #'/'
+    b.ne .Lnot_disk
+    add x0, x0, #6
+    ret
+.Lnot_disk:
     mov x0, #0
     ret
 
@@ -624,6 +786,126 @@ user_spawn_image:
     sub x1, x1, #0x1, lsl #12
     b user_exec
 .size .Luser_bg_entry, . - .Luser_bg_entry
+
+.global user_exec_disk
+.type user_exec_disk, %function
+
+// ABI: Disk filename in x0, bg_mode in w1, spawn_flags in w2. Returns exit code / PID, -1 on missing/err, or -2 on non-exec.
+user_exec_disk:
+    stp x19, x20, [sp, #-144]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x30, [sp, #64]
+    mov x19, x0
+    mov w20, w1
+    mov w21, w2
+
+    bl diskfs_lookup
+    tbnz x0, #63, .Led_err
+    mov x22, x0
+    add x1, sp, #80
+    bl diskfs_get_entry
+    cmp x0, #1
+    b.ne .Led_err
+    ldr w3, [sp, #112]
+    tbz w3, #1, .Led_not_exec
+    ldr w23, [sp, #124]
+    cbz w23, .Led_not_exec
+    movz x3, #2, lsl #16
+    cmp x23, x3
+    b.hi .Led_not_exec
+
+    mov w0, w20
+    bl sched_alloc_arena
+    cbz x0, .Led_err
+    mov x24, x0
+    mov x25, x1
+    mov w26, w2
+
+    sub x27, x25, #0x30, lsl #12
+    mov x0, x22
+    mov x1, #0
+    mov x2, x27
+    mov x3, x23
+    bl diskfs_read
+    cmp x0, x23
+    b.ne .Led_free_err
+
+    mov x0, x27
+    mov x1, x23
+    mov x2, x24
+    sub x3, x25, #0x20, lsl #12
+    mov w4, #1
+    bl .Lload_into_arena
+    mov x22, x0
+
+    add x1, x23, #63
+    bic x1, x1, #63
+    add x1, x27, x1
+    mov x2, x27
+.Led_wipe_stage:
+    stp xzr, xzr, [x2, #0]
+    stp xzr, xzr, [x2, #16]
+    stp xzr, xzr, [x2, #32]
+    stp xzr, xzr, [x2, #48]
+    add x2, x2, #64
+    cmp x2, x1
+    b.lo .Led_wipe_stage
+    mrs x3, ctr_el0
+    ubfx x3, x3, #16, #4
+    mov x4, #4
+    lsl x3, x4, x3
+    mov x2, x27
+.Led_wipe_dc:
+    dc cvau, x2
+    add x2, x2, x3
+    cmp x2, x1
+    b.lo .Led_wipe_dc
+    dsb ish
+
+    cbz x22, .Led_free_not_exec
+    cbnz w20, .Led_spawn_bg
+    mrs x3, tpidr_el1
+    stp x24, x25, [x3, #TCB_ARENA_BASE]
+    str w26, [x3, #TCB_ARENA_MASK]
+    mov x0, x22
+    sub x1, x25, #0x1, lsl #12
+    bl user_exec
+    b .Led_ret
+
+.Led_spawn_bg:
+    mov x0, x19
+    adr x1, .Luser_bg_entry
+    mov x2, x22
+    mov x3, x24
+    mov x4, x25
+    mov w5, w26
+    mrs x6, tpidr_el1
+    mov w7, w21
+    bl sched_spawn_user
+    tbnz x0, #63, .Led_free_err
+    b .Led_ret
+
+.Led_free_not_exec:
+    mov w0, w26
+    bl sched_free_arena_mask
+.Led_not_exec:
+    mov x0, #-2
+    b .Led_ret
+.Led_free_err:
+    mov w0, w26
+    bl sched_free_arena_mask
+.Led_err:
+    mov x0, #-1
+.Led_ret:
+    ldp x27, x30, [sp, #64]
+    ldp x25, x26, [sp, #48]
+    ldp x23, x24, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #144
+    ret
+.size user_exec_disk, . - user_exec_disk
 
 .global user_run_demo
 .type user_run_demo, %function
