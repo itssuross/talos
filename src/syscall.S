@@ -222,14 +222,9 @@ syscall_dispatch:
     cmp x3, x24
     b.hi .Lsys_invalid
 
-    mov x22, x21
-.Lwrite_loop:
-    cbz x22, .Lwrite_done
-    ldrb w0, [x20], #1
-    bl uart_putc
-    sub x22, x22, #1
-    b .Lwrite_loop
-.Lwrite_done:
+    mov x0, x20
+    mov x1, x21
+    bl uart_write
     str x21, [x19, #0]
     b .Lsys_done
 
