@@ -67,19 +67,21 @@ test: all $(DISK)
 		: >$(BUILD)/test.log; \
 		( tries=0; until grep -q '^talos> ' $(BUILD)/test.log; do \
 			tries=$$((tries + 1)); test $$tries -lt 100 || exit 1; sleep 0.05; \
-		  done; sleep 0.15; printf 'ticks\nuptime\nuser\nuser fault\n'; \
-		  printf 'help\nversion\ninfo\ncpuinfo\nmmu\nblkinfo\nblkwrite 0 TalosDiskOK\nblkread 0\nls\ncat motd.txt\nexec sysinfo.elf\nexec echo.elf\nhello-stdin\nexec selftest.elf\nexec reader.bin\nexec hello.bin\nexec blktest.bin\nexec fault.bin\nyield\ntasks\npeek 0x40080000\nreboot\n'; \
+		  done; sleep 0.15; printf 'ticks\n\033[A\nuptime\nuser\nuser fault\n'; \
+		  printf 'help\nversion\ninfo\ncpuinfo\nmmu\nblkinfo\nblkwrite 0 TalosDiskOK\nblkread 0\nls /disk\nexec blktest.bin\nexec hello.bin > sector:2\nblkread 2\nls\ncat motd.txt\nexec sysinfo.elf\nexec echo.elf\nhello-stdin\nexec echo.elf < motd.txt\n'; \
+		  printf 'mkfs\nwrite /disk/note.txt PersistShellOK\ncat motd.txt > /disk/motd.copy\nls /disk\ncat /disk/note.txt\ncat /disk/motd.copy\nexec reader.bin &\nexec hello.bin &\nwait\nexec selftest.elf\nexec reader.bin\nexec hello.bin\nexec fault.bin\ntop\nqyield\ntasks\npeek 0x40080000\nreboot\n'; \
 		  tries=0; until test "$$(grep -Fc "Type 'help' for available commands." $(BUILD)/test.log)" -ge 2 && tail -n 1 $(BUILD)/test.log | grep -q '^talos> '; do \
 			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
-		  done; sleep 0.05; printf 'blkread 0\nhalt\n' ) | \
-		perl -e 'alarm 15; exec @ARGV' $(QEMU) $(QEMU_FLAGS) -kernel $(ELF) >$(BUILD)/test.log 2>&1 || status=$$?; \
+		  done; sleep 0.05; printf 'diskls\ncat /disk/el0boot.txt\ncat /disk/note.txt\nrm /disk/el0boot.txt\ncat /disk/el0boot.txt\nhalt\n' ) | \
+		perl -e 'alarm 20; exec @ARGV' $(QEMU) $(QEMU_FLAGS) -kernel $(ELF) >$(BUILD)/test.log 2>&1 || status=$$?; \
 		cat $(BUILD)/test.log; \
 		test "$$status" -eq 0 && \
-		grep -Fq "Talos v1.0.2 (aarch64-virt)" $(BUILD)/test.log && \
-		grep -Fq "Talos v1.0.2 (aarch64-virt) - Pure AArch64 Assembly Microkernel" $(BUILD)/test.log && \
-		grep -Fq "ABI: v1.0 (12 syscalls, EL1 MMU 4KiB/39-bit, GICv2, 4-core SMP, VirtIO-Blk, ELF64)" $(BUILD)/test.log && \
+		grep -Fq "Talos v1.1.0 (aarch64-virt)" $(BUILD)/test.log && \
+		grep -Fq "Talos v1.1.0 (aarch64-virt) - Pure AArch64 Assembly Microkernel" $(BUILD)/test.log && \
+		grep -Fq "ABI: v1.1 (18 syscalls, EL1 MMU 4KiB/39-bit, GICv2, 4-core SMP, VirtIO-Blk, TalosDiskFS, ELF64)" $(BUILD)/test.log && \
 		grep -q "^talos> help" $(BUILD)/test.log && \
-		grep -q "^Commands: .*version.*cpuinfo.*ls.*cat <file>.*exec <file>.*user \[fault\]" $(BUILD)/test.log && \
+		grep -q "^Commands: .*version.*cpuinfo.*top.*ls.*cat <file>.*mkfs.*exec <file>.*user \[fault\]" $(BUILD)/test.log && \
+		test "$$(grep -c '^talos> ticks[[:space:]]*$$' $(BUILD)/test.log)" -ge 2 && \
 		grep -q "^CurrentEL: 1" $(BUILD)/test.log && \
 		grep -q "^Online CPUs: 4 / 4" $(BUILD)/test.log && \
 		grep -Fq "CPU  MPIDR               STATE    IRQ_TICKS  SGI_IPI" $(BUILD)/test.log && \
@@ -97,20 +99,27 @@ test: all $(DISK)
 		grep -Fq "TYPE  SIZE      NAME" $(BUILD)/test.log && \
 		grep -q "motd.txt" $(BUILD)/test.log && \
 		grep -q "Welcome to TalosFS" $(BUILD)/test.log && \
-		test "$$(grep -Fc 'Welcome to TalosFS' $(BUILD)/test.log)" -ge 2 && \
+		test "$$(grep -Fc 'Welcome to TalosFS' $(BUILD)/test.log)" -ge 5 && \
 		grep -q '^sysinfo\.elf: ELF64 PT_LOAD + \.bss zeroing verified!' $(BUILD)/test.log && \
 		grep -q '^echo\.elf: line echoed, exiting!' $(BUILD)/test.log && \
 		grep -q '^hello-stdin[[:space:]]*$$' $(BUILD)/test.log && \
-		grep -Fq "selftest.elf: 18/18 adversarial ABI checks passed!" $(BUILD)/test.log && \
+		grep -Fq "selftest.elf: 24/24 adversarial ABI checks passed!" $(BUILD)/test.log && \
 		awk '/^talos> exec (sysinfo|echo|selftest)\.elf[[:space:]]*$$/ { pending = 1; next } \
 			/^talos> / { pending = 0 } pending && /^Exited with code: 0[[:space:]]*$$/ { ok++; pending = 0 } \
 			END { exit (ok != 3) }' $(BUILD)/test.log && \
 		grep -q "hello.bin: running in EL0t via exec!" $(BUILD)/test.log && \
+		grep -Fq "Spawned background task: 6" $(BUILD)/test.log && \
+		grep -Fq "Spawned background task: 7" $(BUILD)/test.log && \
+		grep -Fq "Task 6 exited with code: 0" $(BUILD)/test.log && \
+		grep -Fq "Task 7 exited with code: 0" $(BUILD)/test.log && \
 		grep -Fq "Exited with code: 0" $(BUILD)/test.log && \
 		grep -Fq "Exited with code: -1" $(BUILD)/test.log && \
 		grep -Fq "EL0t user process exited with code: 0" $(BUILD)/test.log && \
 		grep -Eq "^\[EL0 fault\] ESR_EL1=0x000000009[23][[:xdigit:]]{6} ELR_EL1=0x0000000040200004 FAR_EL1=0x0000000040080000" $(BUILD)/test.log && \
 		grep -q "EL0t fault isolated; returned to shell." $(BUILD)/test.log && \
+		grep -Fq "Talos v1.1.0 top - uptime " $(BUILD)/test.log && \
+		grep -Fq "EL0t Arena: " $(BUILD)/test.log && \
+		grep -Fq "DiskFS: MOUNTED (" $(BUILD)/test.log && \
 		grep -Fq "Yielded CPU to scheduler." $(BUILD)/test.log && \
 		grep -Fq "ID  STATE     CPU  AFF   SWITCHES  TICKS     NAME" $(BUILD)/test.log && \
 		grep -Eq "^0 +RUNNING +0 +0 +[1-9][0-9]* +[1-9][0-9]* +shell[[:space:]]*$$" $(BUILD)/test.log && \
@@ -132,12 +141,18 @@ test: all $(DISK)
 		grep -Fq "Wrote sector 0." $(BUILD)/test.log && \
 		grep -q "^0x00: 0x736944736F6C6154" $(BUILD)/test.log && \
 		grep -q "^0x08: 0x00000000004B4F6B" $(BUILD)/test.log && \
+		grep -q "^0x00: 0x69622E6F6C6C6568" $(BUILD)/test.log && \
+		grep -Fq "diskfs: not formatted" $(BUILD)/test.log && \
+		grep -Fq "Formatted TalosDiskFS v1" $(BUILD)/test.log && \
 		grep -Fq "blktest.bin: VirtIO-Blk EL0 read/write verified!" $(BUILD)/test.log && \
 		grep -Fq "Rebooting via PSCI SYSTEM_RESET..." $(BUILD)/test.log && \
-		awk '/^Rebooting via PSCI SYSTEM_RESET/ { rebooted = 1; next } \
-			rebooted && /^0x00: 0x736944736F6C6154/ { w0 = 1 } \
-			rebooted && /^0x08: 0x00000000004B4F6B/ { w1 = 1 } \
-			END { exit !(rebooted && w0 && w1) }' $(BUILD)/test.log && \
+		awk '{ sub(/\r$$/, "") } \
+			/^Rebooting via PSCI SYSTEM_RESET/ { rebooted = 1; next } \
+			rebooted && /^EL0-PERSIST-V110$$/ { p1 = 1 } \
+			rebooted && /^PersistShellOK$$/ { p2 = 1 } \
+			rebooted && /^Removed \/disk\/el0boot\.txt\.$$/ { rm = 1 } \
+			rebooted && rm && /^cat: file not found$$/ { gone = 1 } \
+			END { exit !(rebooted && p1 && p2 && rm && gone) }' $(BUILD)/test.log && \
 		grep -q "Halting via PSCI SYSTEM_OFF" $(BUILD)/test.log
 
 clean:
