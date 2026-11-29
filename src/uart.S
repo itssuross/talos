@@ -2,6 +2,16 @@
 .balign 4
 uart_lock:
     .word 0
+.balign 8
+.global io_putc_hook
+io_putc_hook:
+    .quad 0
+.global io_getc_hook
+io_getc_hook:
+    .quad 0
+.global io_hook_tcb
+io_hook_tcb:
+    .quad 0
 
 .section .text, "ax"
 
@@ -38,17 +48,35 @@ uart_init:
 .global uart_putc
 .type uart_putc, %function
 
-// ABI: Byte in w0. Clobbers x0–x3 and NZCV.
+// ABI: Byte in w0. Preserves DAIF; clobbers x0–x3 and NZCV.
 uart_putc:
-    stp x19, x30, [sp, #-16]!
+    adrp x1, io_putc_hook
+    ldr x1, [x1, :lo12:io_putc_hook]
+    cbz x1, .Luart_putc_hw
+    adrp x2, io_hook_tcb
+    ldr x2, [x2, :lo12:io_hook_tcb]
+    mrs x3, tpidr_el1
+    cmp x2, x3
+    b.ne .Luart_putc_hw
+    br x1
+.Luart_putc_hw:
+    stp x19, x20, [sp, #-32]!
+    str x30, [sp, #16]
     mov w19, w0
+    mrs x20, daif
+    msr daifset, #2
+    isb
     adr x0, uart_lock
     bl spin_lock
     mov w0, w19
     bl .Luart_putc_raw
     adr x0, uart_lock
-    ldp x19, x30, [sp], #16
-    b spin_unlock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    ldr x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+    ret
 .size uart_putc, . - uart_putc
 
 // ABI: Byte in w0. Clobbers x0–x3 and NZCV.
@@ -71,8 +99,18 @@ uart_putc:
 .global uart_getc
 .type uart_getc, %function
 
-// ABI: Returns a byte in w0. Clobbers x0 and x1.
+// ABI: Returns a byte in w0. Clobbers x0–x3 and NZCV.
 uart_getc:
+    adrp x1, io_getc_hook
+    ldr x1, [x1, :lo12:io_getc_hook]
+    cbz x1, .Luart_getc_hw
+    adrp x2, io_hook_tcb
+    ldr x2, [x2, :lo12:io_hook_tcb]
+    mrs x3, tpidr_el1
+    cmp x2, x3
+    b.ne .Luart_getc_hw
+    br x1
+.Luart_getc_hw:
     mov x1, #UART0_BASE
 .Lrx_wait:
     ldr w0, [x1, #UART_FR]
@@ -82,15 +120,53 @@ uart_getc:
     ret
 .size uart_getc, . - uart_getc
 
+.global uart_try_getc
+.type uart_try_getc, %function
+
+// ABI: Non-blocking RX poll; returns 0–255 in x0 or -1 when empty. Clobbers x0–x1.
+uart_try_getc:
+    mov x1, #UART0_BASE
+    ldr w0, [x1, #UART_FR]
+    tbnz w0, #UART_RXFE, .Ltry_empty
+    ldr w0, [x1, #UART_DR]
+    and x0, x0, #0xff
+    ret
+.Ltry_empty:
+    mov x0, #-1
+    ret
+.size uart_try_getc, . - uart_try_getc
+
 .global uart_puts
 .type uart_puts, %function
 
-// ABI: NUL-terminated string in x0. Clobbers x0–x3 and NZCV.
+// ABI: NUL-terminated string in x0. Preserves DAIF; clobbers x0–x3 and NZCV.
 uart_puts:
     stp x29, x30, [sp, #-32]!
     mov x29, sp
-    str x19, [sp, #16]
+    stp x19, x20, [sp, #16]
     mov x19, x0
+    adrp x1, io_putc_hook
+    ldr x1, [x1, :lo12:io_putc_hook]
+    cbz x1, .Lputs_hw
+    adrp x2, io_hook_tcb
+    ldr x2, [x2, :lo12:io_hook_tcb]
+    mrs x3, tpidr_el1
+    cmp x2, x3
+    b.ne .Lputs_hw
+    mov x20, x1
+.Lputs_hook_loop:
+    ldrb w0, [x19], #1
+    cbz w0, .Lputs_hook_done
+    blr x20
+    b .Lputs_hook_loop
+.Lputs_hook_done:
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+.Lputs_hw:
+    mrs x20, daif
+    msr daifset, #2
+    isb
     adr x0, uart_lock
     bl spin_lock
 
@@ -103,7 +179,9 @@ uart_puts:
 .Lputs_done:
     adr x0, uart_lock
     bl spin_unlock
-    ldr x19, [sp, #16]
+    msr daif, x20
+    isb
+    ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #32
     ret
 .size uart_puts, . - uart_puts
