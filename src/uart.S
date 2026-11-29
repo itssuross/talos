@@ -186,6 +186,56 @@ uart_puts:
     ret
 .size uart_puts, . - uart_puts
 
+.global uart_write
+.type uart_write, %function
+
+// ABI: Buffer in x0, byte length in x1. Preserves DAIF; clobbers x0–x3 and NZCV.
+uart_write:
+    cbz x1, .Luwrite_noop
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    str x21, [sp, #32]
+    mov x19, x0
+    mov x20, x1
+    adrp x1, io_putc_hook
+    ldr x1, [x1, :lo12:io_putc_hook]
+    cbz x1, .Luwrite_hw
+    adrp x2, io_hook_tcb
+    ldr x2, [x2, :lo12:io_hook_tcb]
+    mrs x3, tpidr_el1
+    cmp x2, x3
+    b.ne .Luwrite_hw
+    mov x21, x1
+.Luwrite_hook:
+    ldrb w0, [x19], #1
+    blr x21
+    subs x20, x20, #1
+    b.ne .Luwrite_hook
+    b .Luwrite_ret
+.Luwrite_hw:
+    mrs x21, daif
+    msr daifset, #2
+    isb
+    adr x0, uart_lock
+    bl spin_lock
+.Luwrite_loop:
+    ldrb w0, [x19], #1
+    bl .Luart_putc_raw
+    subs x20, x20, #1
+    b.ne .Luwrite_loop
+    adr x0, uart_lock
+    bl spin_unlock
+    msr daif, x21
+    isb
+.Luwrite_ret:
+    ldr x21, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+.Luwrite_noop:
+    ret
+.size uart_write, . - uart_write
+
 .global uart_puthex
 .type uart_puthex, %function
 
