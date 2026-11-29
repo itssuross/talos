@@ -1,7 +1,12 @@
-.equ USER_BASE,        0x40200000
-.equ USER_END,         0x40400000
 .equ USER_CODE_MAX,    0x00100000
-.equ USER_STACK_TOP,   0x403ff000
+.equ TCB_ID,           16
+.equ TCB_USER_RET_SP,  64
+.equ TCB_EXIT_CODE,    72
+.equ TCB_ARENA_BASE,   80
+.equ TCB_ARENA_END,    88
+.equ TCB_IS_USER,      96
+.equ TCB_FD_TABLE,     112
+.equ TCB_ARENA_MASK,   208
 .equ SYS_EXIT,         0
 .equ SYS_WRITE,        1
 .equ SYS_GETTICKS,     2
@@ -14,21 +19,14 @@
 .equ SYS_BLK_READ,     9
 .equ SYS_BLK_WRITE,    10
 .equ SYS_GETC,         11
+.equ SYS_GETPID,       15
+.equ SYS_SPAWN,        16
+.equ SYS_WAIT,         17
 .equ SYS_WRITE_MAX,    256
 .equ SYS_OPEN_MAX_LEN, 64
 .equ SYS_READ_MAX,     4096
 .equ FD_MAX,           4
 .equ FD_ENTRY_SIZE,    24
-
-.section .bss, "aw", @nobits
-.balign 8
-user_return_sp:
-    .quad 0
-user_exit_code:
-    .quad 0
-// 4 slots x 24 bytes: +0x00 in_use, +0x08 entry_ptr, +0x10 offset.
-fd_table:
-    .skip 96
 
 .section .text, "ax"
 .global user_exec
@@ -48,18 +46,24 @@ user_exec:
     msr daifset, #2
     isb
 
+    mrs x3, tpidr_el1
     mov x2, sp
-    adrp x3, user_return_sp
-    str x2, [x3, :lo12:user_return_sp]
-    adrp x3, user_exit_code
-    str xzr, [x3, :lo12:user_exit_code]
+    str x2, [x3, #TCB_USER_RET_SP]
+    str xzr, [x3, #TCB_EXIT_CODE]
+    mov x2, #1
+    str x2, [x3, #TCB_IS_USER]
+    ldr x4, [x3, #TCB_ARENA_BASE]
+    cbnz x4, .Lexec_arena_set
+    movz x4, #0x4020, lsl #16
+    movz x5, #0x4040, lsl #16
+    stp x4, x5, [x3, #TCB_ARENA_BASE]
+.Lexec_arena_set:
 
-    adrp x2, fd_table
-    add x2, x2, :lo12:fd_table
-    mov x3, #12
+    add x2, x3, #TCB_FD_TABLE
+    mov x4, #6
 .Lzero_fds:
-    str xzr, [x2], #8
-    subs x3, x3, #1
+    stp xzr, xzr, [x2], #16
+    subs x4, x4, #1
     b.ne .Lzero_fds
 
     msr sp_el0, x1
@@ -103,13 +107,28 @@ user_exec:
 .global user_exit_to_kernel
 .type user_exit_to_kernel, %function
 
-// ABI: Exit code in x0. Restores user_exec frame and returns to user_exec caller.
+// ABI: Exit code in x0. Restores user_exec frame on current TCB and returns to user_exec caller.
 user_exit_to_kernel:
-    adrp x1, user_exit_code
-    str x0, [x1, :lo12:user_exit_code]
-    adrp x1, user_return_sp
-    ldr x1, [x1, :lo12:user_return_sp]
-    mov sp, x1
+    msr daifset, #2
+    isb
+    mrs x1, tpidr_el1
+    str x0, [x1, #TCB_EXIT_CODE]
+    str xzr, [x1, #TCB_IS_USER]
+    add x2, x1, #TCB_FD_TABLE
+    mov x3, #6
+.Lexit_clear_fds:
+    stp xzr, xzr, [x2], #16
+    subs x3, x3, #1
+    b.ne .Lexit_clear_fds
+    ldr x2, [x1, #TCB_USER_RET_SP]
+    mov sp, x2
+    mov x19, x0
+    mov x20, x1
+    mov x0, x20
+    bl sched_detach_el0_children
+    mov x0, x20
+    bl sched_free_tcb_arena
+    mov x0, x19
     ldr x2, [sp, #96]
     ldp x19, x20, [sp, #0]
     ldp x21, x22, [sp, #16]
@@ -128,11 +147,14 @@ user_exit_to_kernel:
 
 // ABI: Trap frame pointer in x0. Clobbers caller-saved registers and NZCV.
 syscall_dispatch:
-    stp x29, x30, [sp, #-48]!
+    stp x29, x30, [sp, #-64]!
     mov x29, sp
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
     mov x19, x0
+    mrs x22, tpidr_el1
+    ldp x23, x24, [x22, #TCB_ARENA_BASE]
 
     ldr x8, [x19, #64]
     cmp x8, #SYS_EXIT
@@ -159,6 +181,12 @@ syscall_dispatch:
     b.eq .Lsys_blk
     cmp x8, #SYS_GETC
     b.eq .Lsys_getc
+    cmp x8, #SYS_GETPID
+    b.eq .Lsys_getpid
+    cmp x8, #SYS_SPAWN
+    b.eq .Lsys_spawn
+    cmp x8, #SYS_WAIT
+    b.eq .Lsys_wait
 
 .Lsys_invalid:
     mov x0, #-1
@@ -171,17 +199,15 @@ syscall_dispatch:
 
 .Lsys_write:
     ldp x20, x21, [x19, #0]
-    movz x2, #0x4020, lsl #16 // USER_BASE
-    cmp x20, x2
+    cmp x20, x23
     b.lo .Lsys_invalid
-    movz x2, #0x4040, lsl #16 // USER_END
-    cmp x20, x2
+    cmp x20, x24
     b.hs .Lsys_invalid
     cmp x21, #SYS_WRITE_MAX
     b.hi .Lsys_invalid
     adds x3, x20, x21
     b.cs .Lsys_invalid
-    cmp x3, x2
+    cmp x3, x24
     b.hi .Lsys_invalid
 
     mov x22, x21
@@ -227,11 +253,9 @@ syscall_dispatch:
 
 .Lsys_blk:
     ldp x0, x1, [x19]
-    mov x2, #USER_BASE
-    cmp x1, x2
+    cmp x1, x23
     b.lo .Lsys_invalid
-    mov x2, #USER_END
-    sub x2, x2, #512
+    sub x2, x24, #512
     cmp x1, x2
     b.hi .Lsys_invalid
     cmp x8, #SYS_BLK_READ
@@ -246,33 +270,16 @@ syscall_dispatch:
 
 .Lsys_open:
     ldr x20, [x19, #0]
-    movz x2, #0x4020, lsl #16 // USER_BASE
-    cmp x20, x2
-    b.lo .Lsys_invalid
-    movz x3, #0x4040, lsl #16 // USER_END
-    cmp x20, x3
-    b.hs .Lsys_invalid
-
     mov x0, x20
-    mov x1, #0
-.Lopen_scan:
-    cmp x0, x3
-    b.hs .Lsys_invalid
-    ldrb w2, [x0], #1
-    cbz w2, .Lopen_nul_ok
-    add x1, x1, #1
-    cmp x1, #SYS_OPEN_MAX_LEN
-    b.lo .Lopen_scan
-    b .Lsys_invalid
+    bl .Lvalidate_user_path
+    cbnz x0, .Lsys_invalid
 
-.Lopen_nul_ok:
     mov x0, x20
     bl ramfs_lookup
     cbz x0, .Lsys_invalid
     mov x21, x0
 
-    adrp x1, fd_table
-    add x1, x1, :lo12:fd_table
+    add x1, x22, #TCB_FD_TABLE
     mov x0, #0
 .Lopen_find_fd:
     ldr x2, [x1, #0]
@@ -298,24 +305,21 @@ syscall_dispatch:
     b.hs .Lsys_invalid
     add x3, x0, x0, lsl #1
     lsl x3, x3, #3 // fd * 24
-    adrp x4, fd_table
-    add x4, x4, :lo12:fd_table
+    add x4, x22, #TCB_FD_TABLE
     add x4, x4, x3
     ldr x5, [x4, #0]
     cmp x5, #1
     b.ne .Lsys_invalid
 
-    movz x5, #0x4020, lsl #16 // USER_BASE
-    cmp x1, x5
+    cmp x1, x23
     b.lo .Lsys_invalid
-    movz x6, #0x4040, lsl #16 // USER_END
-    cmp x1, x6
+    cmp x1, x24
     b.hs .Lsys_invalid
     cmp x2, #SYS_READ_MAX
     b.hi .Lsys_invalid
     adds x5, x1, x2
     b.cs .Lsys_invalid
-    cmp x5, x6
+    cmp x5, x24
     b.hi .Lsys_invalid
 
     ldr x5, [x4, #8]  // entry_ptr
@@ -350,49 +354,149 @@ syscall_dispatch:
     b.hs .Lsys_invalid
     add x1, x0, x0, lsl #1
     lsl x1, x1, #3 // fd * 24
-    adrp x2, fd_table
-    add x2, x2, :lo12:fd_table
+    add x2, x22, #TCB_FD_TABLE
     add x2, x2, x1
     ldr x3, [x2, #0]
-    cmp x3, #1
-    b.ne .Lsys_invalid
+    cbz x3, .Lsys_invalid
     str xzr, [x2, #0]
     str xzr, [x19, #0]
+    b .Lsys_done
+
+.Lsys_getpid:
+    ldr x0, [x22, #TCB_ID]
+    str x0, [x19, #0]
+    b .Lsys_done
+
+.Lsys_spawn:
+    ldr x20, [x19, #0]
+    mov x0, x20
+    bl .Lvalidate_user_path
+    cbnz x0, .Lsys_invalid
+    mov x0, x20
+    bl ramfs_lookup
+    cbz x0, .Lsys_invalid
+    ldr x1, [x0, #24]
+    cmp x1, #1
+    b.ne .Lsys_invalid
+    ldp x1, x2, [x0, #8]
+    mov x0, x20
+    mov w3, #3
+    bl user_spawn_image
+    str x0, [x19, #0]
+    b .Lsys_done
+
+.Lsys_wait:
+    ldp x20, x21, [x19, #0]
+    cbz x21, .Lwait_do
+    tst x21, #7
+    b.ne .Lsys_invalid
+    cmp x21, x23
+    b.lo .Lsys_invalid
+    sub x2, x24, #8
+    cmp x21, x2
+    b.hi .Lsys_invalid
+.Lwait_do:
+    sub sp, sp, #16
+    mov x0, x20
+    mov x1, sp
+    mov w2, #2
+    bl sched_wait
+    ldr x2, [sp], #16
+    tbnz x0, #63, .Lsys_invalid
+    cbz x21, .Lwait_store_pid
+    str x2, [x21]
+.Lwait_store_pid:
+    str x0, [x19, #0]
 
 .Lsys_done:
+    ldp x23, x24, [sp, #48]
     ldp x21, x22, [sp, #32]
     ldp x19, x20, [sp, #16]
-    ldp x29, x30, [sp], #48
+    ldp x29, x30, [sp], #64
     ret
 .size syscall_dispatch, . - syscall_dispatch
 
-// ABI: Zeroes [USER_BASE, USER_END) and synchronizes D/I caches. Preserves x0–x1; clobbers x2–x5 and NZCV.
-.Lzero_user_arena:
-    movz x2, #0x4020, lsl #16 // USER_BASE
-    movz x3, #0x4040, lsl #16 // USER_END
-    mov x4, x2
-.Lzero_arena_loop:
-    stp xzr, xzr, [x4, #0]
-    stp xzr, xzr, [x4, #16]
-    stp xzr, xzr, [x4, #32]
-    stp xzr, xzr, [x4, #48]
-    add x4, x4, #64
-    cmp x4, x3
-    b.lo .Lzero_arena_loop
-    mrs x5, ctr_el0
-    ubfx x5, x5, #16, #4 // DminLine
-    mov x4, #4
-    lsl x5, x4, x5
-    mov x4, x2
-.Lzero_arena_dc:
-    dc cvau, x4
-    add x4, x4, x5
-    cmp x4, x3
-    b.lo .Lzero_arena_dc
+// ABI: Path pointer in x0, bounds in x23..x24. Returns 0 on valid NUL-terminated path or -1 in x0. Clobbers x0–x2 and NZCV.
+.Lvalidate_user_path:
+    cmp x0, x23
+    b.lo .Lpath_bad
+    cmp x0, x24
+    b.hs .Lpath_bad
+    mov x1, #0
+.Lpath_scan:
+    cmp x0, x24
+    b.hs .Lpath_bad
+    ldrb w2, [x0], #1
+    cbz w2, .Lpath_ok
+    add x1, x1, #1
+    cmp x1, #SYS_OPEN_MAX_LEN
+    b.lo .Lpath_scan
+.Lpath_bad:
+    mov x0, #-1
+    ret
+.Lpath_ok:
+    mov x0, #0
+    ret
+
+// ABI: Image at x0, size in x1, arena_base in x2, arena_end in x3, allow_elf in w4. Returns entry VA or 0 in x0. Clobbers x0–x16 and NZCV.
+.Lload_into_arena:
+    cbz x0, .Lload_arena_fail
+    cbz x1, .Lload_arena_fail
+    sub x5, x3, #0x10, lsl #12
+    cmp x2, x5
+    b.hs .Lload_arena_fail
+    cbz w4, .Lload_flat_blob
+    cmp x1, #4
+    b.lo .Lload_flat_blob
+    ldr w6, [x0]
+    movz w7, #0x457f
+    movk w7, #0x464c, lsl #16
+    cmp w6, w7
+    b.ne .Lload_flat_blob
+    mov x3, x5
+    b elf64_load_in_arena
+
+.Lload_flat_blob:
+    sub x6, x5, x2
+    mov x7, #USER_CODE_MAX
+    cmp x6, x7
+    csel x6, x6, x7, lo
+    cmp x1, x6
+    b.hi .Lload_arena_fail
+
+    mov x6, x2
+    add x7, x2, x1
+.Lcopy_blob_loop:
+    ldrb w8, [x0], #1
+    strb w8, [x6], #1
+    cmp x6, x7
+    b.lo .Lcopy_blob_loop
+
+    mrs x8, ctr_el0
+    ubfx x9, x8, #16, #4 // DminLine
+    and x8, x8, #15      // IminLine
+    mov x10, #4
+    lsl x9, x10, x9
+    lsl x8, x10, x8
+    mov x6, x2
+.Lblob_dc_clean:
+    dc cvau, x6
+    add x6, x6, x9
+    cmp x6, x7
+    b.lo .Lblob_dc_clean
     dsb ish
-    ic ialluis
+    mov x6, x2
+.Lblob_ic_inval:
+    ic ivau, x6
+    add x6, x6, x8
+    cmp x6, x7
+    b.lo .Lblob_ic_inval
     dsb ish
     isb
+    mov x0, x2
+    ret
+.Lload_arena_fail:
+    mov x0, #0
     ret
 
 .global user_exec_image
@@ -400,86 +504,131 @@ syscall_dispatch:
 
 // ABI: Image at x0 of size x1. Returns exit code or -1 in x0. Clobbers caller-saved registers and NZCV.
 user_exec_image:
-    cbz x0, .Limage_invalid
-    cmp x1, #4
-    b.lo user_exec_blob
-    ldr w2, [x0]
-    movz w3, #0x457f
-    movk w3, #0x464c, lsl #16
-    cmp w2, w3
-    b.ne user_exec_blob
-
-    stp x29, x30, [sp, #-16]!
-    mov x29, sp
-    bl .Lzero_user_arena
-    bl elf64_load
-    cbz x0, .Limage_load_failed
-    ldr x1, =USER_STACK_TOP
-    bl user_exec
-    ldp x29, x30, [sp], #16
-    ret
-.Limage_load_failed:
-    ldp x29, x30, [sp], #16
-.Limage_invalid:
-    mov x0, #-1
-    ret
+    mov w2, #1
+    b .Luser_exec_fg
 .size user_exec_image, . - user_exec_image
 
 .global user_exec_blob
 .type user_exec_blob, %function
 
-// ABI: Code pointer in x0, size in x1; returns exit code in x0 or -1. Clobbers x0–x5 and NZCV.
+// ABI: Code pointer in x0, size in x1; returns exit code in x0 or -1. Clobbers caller-saved registers and NZCV.
 user_exec_blob:
-    cbz x0, .Lblob_invalid
-    cbz x1, .Lblob_invalid
-    movz x2, #0x10, lsl #16 // USER_CODE_MAX (1 MiB)
-    cmp x1, x2
-    b.hi .Lblob_invalid
-
-    stp x29, x30, [sp, #-16]!
-    mov x29, sp
-    bl .Lzero_user_arena
-
-    movz x2, #0x4020, lsl #16 // USER_BASE
-    mov x3, x2
-    add x5, x2, x1
-.Lcopy_blob:
-    ldrb w4, [x0], #1
-    strb w4, [x3], #1
-    cmp x3, x5
-    b.lo .Lcopy_blob
-
-    mov x4, x2
-.Ldc_clean:
-    dc cvau, x4
-    add x4, x4, #16
-    cmp x4, x3
-    b.lo .Ldc_clean
-    dsb ish
-    mov x4, x2
-.Lic_inval:
-    ic ivau, x4
-    add x4, x4, #16
-    cmp x4, x3
-    b.lo .Lic_inval
-    dsb ish
-    isb
-
-    mov x0, x2
-    movz x1, #0xf000
-    movk x1, #0x403f, lsl #16 // USER_STACK_TOP
+    mov w2, #0
+.Luser_exec_fg:
+    cbz x0, .Lfg_invalid
+    cbz x1, .Lfg_invalid
+    stp x19, x20, [sp, #-64]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    str x30, [sp, #48]
+    mov x19, x0
+    mov x20, x1
+    mov w21, w2
+    mov w0, #0
+    bl sched_alloc_arena
+    cbz x0, .Lfg_fail_pop
+    mov x22, x0
+    mov x23, x1
+    mov w24, w2
+    mov x0, x19
+    mov x1, x20
+    mov x2, x22
+    mov x3, x23
+    mov w4, w21
+    bl .Lload_into_arena
+    cbz x0, .Lfg_free_fail
+    mrs x3, tpidr_el1
+    stp x22, x23, [x3, #TCB_ARENA_BASE]
+    str w24, [x3, #TCB_ARENA_MASK]
+    sub x1, x23, #0x1, lsl #12
     bl user_exec
-    ldp x29, x30, [sp], #16
+    b .Lfg_ret
+.Lfg_free_fail:
+    mov w0, w24
+    bl sched_free_arena_mask
+.Lfg_fail_pop:
+    mov x0, #-1
+.Lfg_ret:
+    ldr x30, [sp, #48]
+    ldp x23, x24, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #64
     ret
-.Lblob_invalid:
+.Lfg_invalid:
     mov x0, #-1
     ret
 .size user_exec_blob, . - user_exec_blob
 
+.global user_spawn_image
+.type user_spawn_image, %function
+
+// ABI: Name in x0, image at x1, size in x2, spawn_flags in w3. Returns task ID (4..7) or -1 in x0. Preserves DAIF and callee-saved registers.
+user_spawn_image:
+    cbz x0, .Lbg_invalid
+    cbz x1, .Lbg_invalid
+    cbz x2, .Lbg_invalid
+    stp x19, x20, [sp, #-64]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x30, [sp, #48]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov w22, w3
+    mov w0, #1
+    bl sched_alloc_arena
+    cbz x0, .Lbg_fail
+    mov x23, x0
+    mov x24, x1
+    mov w25, w2
+    mov x0, x20
+    mov x1, x21
+    mov x2, x23
+    mov x3, x24
+    mov w4, #1
+    bl .Lload_into_arena
+    cbz x0, .Lbg_free_arena
+    mov x2, x0
+    mov x0, x19
+    adr x1, .Luser_bg_entry
+    mov x3, x23
+    mov x4, x24
+    mov w5, w25
+    mrs x6, tpidr_el1
+    mov w7, w22
+    bl sched_spawn_user
+    tbnz x0, #63, .Lbg_free_arena
+    b .Lbg_ret
+.Lbg_free_arena:
+    mov w0, w25
+    bl sched_free_arena_mask
+.Lbg_fail:
+    mov x0, #-1
+.Lbg_ret:
+    ldp x25, x30, [sp, #48]
+    ldp x23, x24, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #64
+    ret
+.Lbg_invalid:
+    mov x0, #-1
+    ret
+.size user_spawn_image, . - user_spawn_image
+
+.type .Luser_bg_entry, %function
+
+// ABI: Entry VA in x0. Runs EL0t image on current background TCB and returns exit code in x0.
+.Luser_bg_entry:
+    mrs x2, tpidr_el1
+    ldr x1, [x2, #TCB_ARENA_END]
+    sub x1, x1, #0x1, lsl #12
+    b user_exec
+.size .Luser_bg_entry, . - .Luser_bg_entry
+
 .global user_run_demo
 .type user_run_demo, %function
 
-// ABI: Mode in x0 (0 = hello.bin, 1 = fault.bin); returns exit code in x0. Clobbers x0–x5 and NZCV.
+// ABI: Mode in x0 (0 = hello.bin, 1 = fault.bin); returns exit code in x0. Clobbers caller-saved registers and NZCV.
 user_run_demo:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
