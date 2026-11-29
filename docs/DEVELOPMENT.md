@@ -75,8 +75,8 @@ You can also inspect raw memory in the `EL0t` arena or kernel tables:
 # Inspect L1 page table entries (mmu_l1)
 (gdb) x/4gx &mmu_l1
 
-# Inspect all 8 scheduler TCBs (64 bytes each)
-(gdb) x/64gx &tcb_table
+# Inspect all 8 scheduler TCBs (256 bytes each)
+(gdb) x/256gx &tcb_table
 
 # Load symbols for a standalone EL0t user program currently mapped at 0x40200000
 (gdb) add-symbol-file build/user/selftest.elf 0x40200000
@@ -205,7 +205,7 @@ Talos is licensed under the **MIT License** ([`LICENSE`](../LICENSE)) and struct
 | Layer | Files | Responsibility |
 | --- | --- | --- |
 | **Hardware Mechanism** | `src/boot.S`, `src/vectors.S`, `src/exceptions.S`, `src/mmu.S`, `src/gic.S`, `src/timer.S`, `src/spinlock.S`, `src/smp.S`, `src/virtio_blk.S`, `src/uart.S` | EL2->EL1h boot, vector table, 2-level MMU, GICv2, 100 Hz timers, spinlocks, 4-core SMP, VirtIO-Blk DMA, PL011 UART0 |
-| **OS Policy & Services** | `src/main.S`, `src/sched.S`, `src/syscall.S`, `src/elf.S`, `src/ramfs.S`, `src/string.S`, `src/shell.S` | Task policy, syscall ABI, ELF64 loader, `TalosFS`, interactive shell |
+| **OS Policy & Services** | `src/main.S`, `src/sched.S`, `src/syscall.S`, `src/elf.S`, `src/ramfs.S`, `src/diskfs.S`, `src/string.S`, `src/shell.S` | Task & arena policy, 18-syscall ABI, ELF64 loader, `TalosFS`, `TalosDiskFS`, interactive shell |
 | **Userspace** | `user/user.ld`, `user/*.S` | Standalone `EL0t` ELF64 programs built against `docs/ABI.md` |
 
 Common ways to build on a fork of Talos:
@@ -246,9 +246,9 @@ rm -rf /tmp/talos-gnu
 
 *(On Linux/WSL2 with `binutils-aarch64-linux-gnu`, pass `AS=aarch64-linux-gnu-as LD=aarch64-linux-gnu-ld OBJCOPY=aarch64-linux-gnu-objcopy` alongside `LLD=`.)*
 
-### The 18-Check `selftest.elf` Adversarial ABI Suite (`user/selftest.S`)
+### The 24-Check `selftest.elf` Adversarial ABI Suite (`user/selftest.S`)
 
-`make test` boots Talos in QEMU, exercises all subsystems (timer, SMP migration across CPUs `0`–`3`, MMU, `TalosFS`, VirtIO-Blk persistence across PSCI warm `reboot`, and `EL0t` fault isolation), and runs `exec selftest.elf`, which verifies 18 adversarial ABI invariants:
+`make test` boots Talos in QEMU, exercises all subsystems (timer, SMP migration across CPUs `0`–`3`, MMU, `TalosFS`, `TalosDiskFS` persistence across PSCI warm `reboot`, shell history & `<`/`>` redirection, `top`, concurrent `EL0t` tasks, and `EL0t` fault isolation), and runs `exec selftest.elf`, which verifies 24 adversarial ABI invariants:
 
 | Check | Invariant Verified |
 | --- | --- |
@@ -270,3 +270,9 @@ rm -rf /tmp/talos-gnu
 | `16` | `SYS_READ` rejects zero-length pointer at `0x4040_0000` on an open FD |
 | `17` | Full 2 MiB `EL0t` arena zeroing before `exec` (`SP_EL0` stack frame and `0x4030_0000` are zero on entry) |
 | `18` | `SYS_CPU_ID` returns `0`–`3`; `SYS_SLEEP(0)` yields; `SYS_SLEEP(1)` and `SYS_SLEEP(2)` advance Core `0` ticks accordingly |
+| `19` | `SYS_GETPID` returns `0`–`7`; first unassigned syscall (`x8 = 18`) returns `-1` |
+| `20` | `SYS_SPAWN` and `SYS_WAIT` reject kernel pointers, non-executables, invalid PIDs, and unaligned `status_ptr` |
+| `21` | Concurrent `EL0t` child processes (`SYS_SPAWN` + `SYS_WAIT`) execute across cores with zero per-TCB `fd_table` cross-talk |
+| `22` | `SYS_CREATE`, `SYS_FD_WRITE`, and `SYS_UNLINK` reject kernel pointers, read-only `TalosFS` paths, and missing files |
+| `23` | `TalosDiskFS` `EL0t` create, multi-write offset tracking, read-only `SYS_OPEN` enforcement, byte-exact `SYS_READ`, and `SYS_UNLINK` |
+| `24` | `TalosDiskFS` persistent `/disk/el0boot.txt` creation and verification from `EL0t` across warm PSCI `SYSTEM_RESET` |
