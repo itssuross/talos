@@ -22,11 +22,25 @@
 .global elf64_load
 .type elf64_load, %function
 
-// ABI: File at x0 of size x1. Returns entry VA or 0 in x0. Clobbers x0–x15 and NZCV.
+// ABI: File at x0 of size x1. Returns entry VA or 0 in x0. Clobbers x0–x16 and NZCV.
 elf64_load:
+    mov x2, #USER_BASE
+    mov x3, #LOAD_LIMIT
+    b elf64_load_in_arena
+.size elf64_load, . - elf64_load
+
+.global elf64_load_in_arena
+.type elf64_load_in_arena, %function
+
+// ABI: File at x0 of size x1, arena_base in x2, load_limit in x3. Returns entry VA or 0 in x0. Clobbers x0–x16 and NZCV.
+elf64_load_in_arena:
     cbz x0, .Linvalid
     cmp x1, #64
     b.lo .Linvalid
+    cmp x2, x3
+    b.hs .Linvalid
+    mov x6, x2
+    mov x7, x3
     adds x2, x0, x1
     b.cs .Linvalid
     ldr w2, [x0]
@@ -56,15 +70,28 @@ elf64_load:
     cmp w2, #64
     b.ne .Linvalid
 
-    mov x6, #USER_BASE
-    mov x7, #LOAD_LIMIT
+    mov x16, #0
     ldr x2, [x0, #E_ENTRY]
     tst x2, #3
     b.ne .Linvalid
     cmp x2, x6
+    b.lo .Ltry_bias
+    cmp x2, x7
+    b.lo .Lentry_ok
+.Ltry_bias:
+    mov x8, #USER_BASE
+    cmp x6, x8
+    b.ls .Linvalid
+    cmp x2, x8
+    b.lo .Linvalid
+    sub x16, x6, x8
+    adds x2, x2, x16
+    b.cs .Linvalid
+    cmp x2, x6
     b.lo .Linvalid
     cmp x2, x7
     b.hs .Linvalid
+.Lentry_ok:
 
     ldrh w3, [x0, #E_PHENTSIZE]
     cmp w3, #56
@@ -102,6 +129,8 @@ elf64_load:
     cbnz x11, .Lvalidate_range
     cbz x12, .Lvalidate_next
 .Lvalidate_range:
+    adds x12, x12, x16
+    b.cs .Linvalid
     cmp x12, x6
     b.lo .Linvalid
     cmp x12, x7
@@ -122,6 +151,7 @@ elf64_load:
     ldr x15, [x14, #P_MEMSZ]
     cbz x15, .Loverlap_next
     ldr x10, [x14, #P_VADDR]
+    add x10, x10, x16
     cmp x10, x13
     b.hs .Loverlap_next
     add x11, x10, x15
@@ -158,6 +188,7 @@ elf64_load:
     ldp x8, x9, [x5, #P_OFFSET]
     ldp x10, x11, [x5, #P_FILESZ]
     cbz x11, .Lload_next
+    add x9, x9, x16
     add x8, x0, x8
     add x11, x9, x11
     mov x12, x9
@@ -200,4 +231,4 @@ elf64_load:
 .Linvalid:
     mov x0, #0
     ret
-.size elf64_load, . - elf64_load
+.size elf64_load_in_arena, . - elf64_load_in_arena
