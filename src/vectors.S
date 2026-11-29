@@ -95,7 +95,8 @@ vectors:
 // ABI: x0 and x1 already saved on the trap frame. Restores interrupted context.
 .Lirq_common:
     save_x2_to_x29
-    str x30, [sp, #240]
+    mrs x2, sp_el0
+    stp x30, x2, [sp, #240]
     mrs x2, elr_el1
     mrs x3, spsr_el1
     stp x2, x3, [sp, #256]
@@ -106,7 +107,8 @@ vectors:
     ldp x2, x3, [sp, #256]
     msr elr_el1, x2
     msr spsr_el1, x3
-    ldr x30, [sp, #240]
+    ldp x30, x2, [sp, #240]
+    msr sp_el0, x2
     restore_x2_to_x29
     ldp x0, x1, [sp, #0]
     add sp, sp, #272
