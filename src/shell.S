@@ -63,7 +63,7 @@ shell_readline:
     mov x29, sp
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
-    str x23, [sp, #48]
+    stp x23, x24, [sp, #48]
     mov x19, x0
     sub x20, x1, #1
     mov x21, #0
@@ -123,13 +123,13 @@ shell_readline:
     sub x3, x3, x4
     add x3, x3, x23
     and x3, x3, #(HISTORY_SLOTS - 1)
-    adrp x2, history_ring
-    add x2, x2, :lo12:history_ring
-    add x2, x2, x3, lsl #7
+    adrp x24, history_ring
+    add x24, x24, :lo12:history_ring
+    add x24, x24, x3, lsl #7
 .Lhist_copy_echo:
     cmp x21, x20
     b.hs .Lread_byte
-    ldrb w0, [x2, x21]
+    ldrb w0, [x24, x21]
     cbz w0, .Lread_byte
     strb w0, [x19, x21]
     add x21, x21, #1
@@ -183,7 +183,7 @@ shell_readline:
 .Lread_done:
     strb wzr, [x19, x21]
     mov x0, x21
-    ldr x23, [sp, #48]
+    ldp x23, x24, [sp, #48]
     ldp x21, x22, [sp, #32]
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #64
@@ -1103,10 +1103,7 @@ shell_run:
     tbnz x0, #63, .Lexec_spawn_err
     mov x19, x0
     bl .Lredir_finish
-    puts_label .Lexec_bg_started
-    mov x0, x19
-    bl uart_putdec
-    b .Lnewline
+    b .Lexec_report_bg
 
 .Lexec_disk_path:
     mov w1, w21
@@ -1131,10 +1128,26 @@ shell_run:
     tbnz x0, #63, .Lexec_not_found
     mov x19, x0
     bl .Lredir_finish
-    puts_label .Lexec_bg_started
-    mov x0, x19
-    bl uart_putdec
-    b .Lnewline
+.Lexec_report_bg:
+    sub sp, sp, #32
+    mov x0, sp
+    adrp x1, .Lexec_bg_started
+    add x1, x1, :lo12:.Lexec_bg_started
+.Lcopy_bg_pfx:
+    ldrb w2, [x1], #1
+    cbz w2, .Lappend_bg_id
+    strb w2, [x0], #1
+    b .Lcopy_bg_pfx
+.Lappend_bg_id:
+    add w2, w19, #'0'
+    strb w2, [x0], #1
+    mov w2, #10
+    strb w2, [x0], #1
+    strb wzr, [x0]
+    mov x0, sp
+    bl uart_puts
+    add sp, sp, #32
+    b .Lcmd_done
 
 .Lexec_report_fg:
     puts_label .Lexec_exited
