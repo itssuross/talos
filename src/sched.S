@@ -1,23 +1,40 @@
-.equ MAX_TASKS, 8
-.equ FIRST_DYNAMIC, 4
-.equ TCB_SHIFT, 6
-.equ TCB_STATE, 8
-.equ TCB_ID, 16
-.equ TCB_SWITCHES, 24
-.equ TCB_TICKS, 32
-.equ TCB_NAME, 40
-.equ TCB_AFFINITY, 48
-.equ TCB_LAST_CPU, 52
-.equ TCB_WAKE_TICK, 56
-.equ READY, 1
-.equ RUNNING, 2
-.equ SLEEPING, 3
+.equ MAX_TASKS,       8
+.equ FIRST_DYNAMIC,   4
+.equ TCB_SHIFT,       8
+.equ TCB_SIZE,        256
+.equ TCB_STATE,       8
+.equ TCB_ID,          16
+.equ TCB_SWITCHES,    24
+.equ TCB_TICKS,       32
+.equ TCB_NAME,        40
+.equ TCB_AFFINITY,    48
+.equ TCB_LAST_CPU,    52
+.equ TCB_WAKE_TICK,   56
+.equ TCB_USER_RET_SP, 64
+.equ TCB_EXIT_CODE,   72
+.equ TCB_ARENA_BASE,  80
+.equ TCB_ARENA_END,   88
+.equ TCB_IS_USER,     96
+.equ TCB_PARENT,      104
+.equ TCB_FD_TABLE,    112
+.equ TCB_ARENA_MASK,  208
+.equ TCB_SPAWN_FLAGS, 212
+.equ TCB_NAME_BUF,    232
+.equ READY,           1
+.equ RUNNING,         2
+.equ SLEEPING,        3
+.equ ZOMBIE,          4
 .equ MAX_SLEEP_TICKS, 0x7fffffffffffffff
+.equ USER_ARENA_BASE, 0x40200000
+.equ USER_ARENA_END,  0x40400000
+.equ ARENA_SLOT_SIZE, 0x00080000
 
 .section .bss, "aw", @nobits
 .balign 4
 .global sched_lock
 sched_lock:
+    .word 0
+arena_bitmap:
     .word 0
 .balign 8
 sched_ready:
@@ -26,7 +43,7 @@ current_task:
     .quad 0, 0, 0, 0
 .balign 16
 tcb_table:
-    .skip 512
+    .skip 2048
 .balign 16
 task_stacks:
     .skip 16384
@@ -74,6 +91,8 @@ sched_init:
     stp x29, x30, [sp, #-16]!
     adr x0, sched_lock
     str wzr, [x0]
+    adr x1, arena_bitmap
+    str wzr, [x1]
     bl spin_lock
     adr x1, tcb_table
     mov x2, #(MAX_TASKS << TCB_SHIFT)
@@ -122,6 +141,7 @@ sched_register_idle:
     str x0, [x1, x0, lsl #3]
     adr x1, tcb_table
     add x1, x1, x0, lsl #TCB_SHIFT
+    msr tpidr_el1, x1
     mov x2, #RUNNING
     stp x2, x0, [x1, #TCB_STATE]
     mov x3, #1
@@ -137,12 +157,32 @@ sched_register_idle:
 
 // ABI: Name, entry and argument in x0–x2. Returns ID or -1 in x0. Preserves DAIF and callee-saved registers.
 sched_spawn:
-    stp x19, x20, [sp, #-48]!
+    mov x3, #0
+    mov x4, #0
+    mov w5, #0
+    mov x6, #0
+    mov w7, #0
+    b sched_spawn_user
+.size sched_spawn, . - sched_spawn
+
+.global sched_spawn_user
+.type sched_spawn_user, %function
+
+// ABI: Name in x0, entry in x1, arg in x2, arena_base in x3, arena_end in x4, arena_mask in w5, parent_tcb in x6, spawn_flags in w7. Returns ID or -1 in x0. Preserves DAIF and callee-saved registers.
+sched_spawn_user:
+    stp x19, x20, [sp, #-80]!
     stp x21, x22, [sp, #16]
-    stp x23, x30, [sp, #32]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x30, [sp, #64]
     mov x19, x0
     mov x20, x1
     mov x21, x2
+    mov x24, x3
+    mov x25, x4
+    uxtw x26, w5
+    bfi x26, x7, #32, #32
+    mov x27, x6
     mrs x22, daif
     msr daifset, #2
     isb
@@ -160,6 +200,28 @@ sched_spawn:
     mov x23, #-1
     b .Lspawn_unlock
 .Lspawn_slot:
+    mov x7, x6
+    mov x8, #TCB_SIZE
+.Lzero_tcb:
+    stp xzr, xzr, [x7], #16
+    subs x8, x8, #16
+    b.ne .Lzero_tcb
+
+    add x9, x6, #TCB_NAME_BUF
+    str x9, [x6, #TCB_NAME]
+    cbz x19, .Lname_done
+    mov x8, #23
+    mov x10, x19
+.Lcopy_tcb_name:
+    ldrb w11, [x10], #1
+    cbz w11, .Lname_nul
+    strb w11, [x9], #1
+    subs x8, x8, #1
+    b.ne .Lcopy_tcb_name
+.Lname_nul:
+    strb wzr, [x9]
+.Lname_done:
+
     sub x5, x23, #(FIRST_DYNAMIC - 1)
     adr x7, task_stacks
     add x7, x7, x5, lsl #12
@@ -175,10 +237,12 @@ sched_spawn:
     mov x9, #READY
     stp x7, x9, [x6]
     stp x23, xzr, [x6, #TCB_ID]
-    stp xzr, x19, [x6, #TCB_TICKS]
     mov w9, #-1
     stp w9, wzr, [x6, #TCB_AFFINITY]
-    str xzr, [x6, #TCB_WAKE_TICK]
+    stp x24, x25, [x6, #TCB_ARENA_BASE]
+    str x27, [x6, #TCB_PARENT]
+    lsr x8, x26, #32
+    stp w26, w8, [x6, #TCB_ARENA_MASK]
 .Lspawn_unlock:
     adr x0, sched_lock
     bl spin_unlock
@@ -190,11 +254,13 @@ sched_spawn:
     msr daif, x22
     isb
     mov x0, x23
-    ldp x23, x30, [sp, #32]
+    ldp x27, x30, [sp, #64]
+    ldp x25, x26, [sp, #48]
+    ldp x23, x24, [sp, #32]
     ldp x21, x22, [sp, #16]
-    ldp x19, x20, [sp], #48
+    ldp x19, x20, [sp], #80
     ret
-.size sched_spawn, . - sched_spawn
+.size sched_spawn_user, . - sched_spawn_user
 
 // ABI: CPU in w0, current TCB in x1, sched_lock held. Returns eligible TCB or zero in x0. Clobbers x2–x7 and NZCV.
 .Lpick_next:
@@ -349,6 +415,7 @@ sched_on_tick:
 .Lswitch_in:
     mov x2, #RUNNING
     str x2, [x0, #TCB_STATE]
+    msr tpidr_el1, x0
     cmp x0, x20
     b.eq .Lunlock
     str w19, [x0, #TCB_LAST_CPU]
@@ -389,12 +456,368 @@ task_trampoline:
     isb
     mov x0, x19
     blr x20
+    mov x21, x0
     msr daifset, #2
     isb
     lock_current
+    str x21, [x20, #TCB_EXIT_CODE]
+    ldr w1, [x20, #TCB_ARENA_MASK]
+    cbz w1, .Ltramp_no_arena
+    adr x2, arena_bitmap
+    ldr w3, [x2]
+    bic w3, w3, w1
+    str w3, [x2]
+    str wzr, [x20, #TCB_ARENA_MASK]
+    stp xzr, xzr, [x20, #TCB_ARENA_BASE]
+.Ltramp_no_arena:
+    ldr w1, [x20, #TCB_SPAWN_FLAGS]
+    tbz w1, #0, .Ltramp_free
+    ldr x2, [x20, #TCB_PARENT]
+    cbz x2, .Ltramp_free
+    mov x3, #ZOMBIE
+    str x3, [x20, #TCB_STATE]
+    b .Ltramp_sched
+.Ltramp_free:
     str xzr, [x20, #TCB_STATE]
+.Ltramp_sched:
     bl .Lreschedule
 .Lexited:
     wfe
     b .Lexited
 .size task_trampoline, . - task_trampoline
+
+// ABI: Start in x0, end in x1 (64-byte aligned, start < end). Clobbers x2–x4 and NZCV.
+.Lzero_arena_range:
+    mov x2, x0
+.Lzero_range_loop:
+    stp xzr, xzr, [x2, #0]
+    stp xzr, xzr, [x2, #16]
+    stp xzr, xzr, [x2, #32]
+    stp xzr, xzr, [x2, #48]
+    add x2, x2, #64
+    cmp x2, x1
+    b.lo .Lzero_range_loop
+    mrs x3, ctr_el0
+    ubfx x3, x3, #16, #4 // DminLine
+    mov x4, #4
+    lsl x3, x4, x3
+    mov x2, x0
+.Lzero_range_dc:
+    dc cvau, x2
+    add x2, x2, x3
+    cmp x2, x1
+    b.lo .Lzero_range_dc
+    dsb ish
+    ic ialluis
+    dsb ish
+    isb
+    ret
+
+.global sched_alloc_arena
+.type sched_alloc_arena, %function
+
+// ABI: Mode in w0 (0 = foreground 0x40200000, 1 = background slot). Returns base in x0 (0 on failure), end in x1, mask in w2. Preserves DAIF and callee-saved registers.
+sched_alloc_arena:
+    stp x19, x20, [sp, #-48]!
+    stp x21, x22, [sp, #16]
+    stp x23, x30, [sp, #32]
+    mov w19, w0
+    mrs x20, daif
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+    adr x1, arena_bitmap
+    ldr w2, [x1]
+    cbnz w19, .Lalloc_bg
+    tbnz w2, #0, .Lalloc_fail
+    cbnz w2, .Lalloc_fg_slot0
+    mov w3, #0x0f
+    str w3, [x1]
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    mov x21, #USER_ARENA_BASE
+    mov x22, #USER_ARENA_END
+    mov x0, x21
+    mov x1, x22
+    bl .Lzero_arena_range
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+    adr x1, arena_bitmap
+    ldr w2, [x1]
+    bic w2, w2, #0x06
+    str w2, [x1]
+    mov w23, #0x09
+    b .Lalloc_unlock_ok
+.Lalloc_fg_slot0:
+    orr w2, w2, #0x01
+    str w2, [x1]
+    adr x0, sched_lock
+    bl spin_unlock
+    mov x21, #USER_ARENA_BASE
+    add x22, x21, #0x80, lsl #12
+    mov w23, #0x01
+    b .Lalloc_zero_tail
+.Lalloc_bg:
+    tbz w2, #1, .Lclaim_slot1
+    tbz w2, #2, .Lclaim_slot2
+    tbz w2, #3, .Lclaim_slot3
+    tbz w2, #0, .Lclaim_slot0
+    b .Lalloc_fail
+.Lclaim_slot1:
+    mov w3, #1
+    b .Lclaim_slot
+.Lclaim_slot2:
+    mov w3, #2
+    b .Lclaim_slot
+.Lclaim_slot3:
+    mov w3, #3
+    b .Lclaim_slot
+.Lclaim_slot0:
+    mov w3, #0
+.Lclaim_slot:
+    mov w4, #1
+    lsl w23, w4, w3
+    orr w2, w2, w23
+    str w2, [x1]
+    mov x21, #USER_ARENA_BASE
+    add x21, x21, x3, lsl #19
+    add x22, x21, #0x80, lsl #12
+    adr x0, sched_lock
+    bl spin_unlock
+.Lalloc_zero_tail:
+    msr daif, x20
+    isb
+    mov x0, x21
+    mov x1, x22
+    bl .Lzero_arena_range
+    b .Lalloc_done
+.Lalloc_unlock_ok:
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    b .Lalloc_done
+.Lalloc_fail:
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    mov x21, #0
+    mov x22, #0
+    mov w23, #0
+.Lalloc_done:
+    mov x0, x21
+    mov x1, x22
+    mov w2, w23
+    ldp x23, x30, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #48
+    ret
+.size sched_alloc_arena, . - sched_alloc_arena
+
+.global sched_free_arena_mask
+.type sched_free_arena_mask, %function
+
+// ABI: Slot mask in w0. Preserves DAIF and callee-saved registers; clobbers x0–x3 and NZCV.
+sched_free_arena_mask:
+    cbz w0, .Lfree_mask_noop
+    stp x19, x20, [sp, #-32]!
+    str x30, [sp, #16]
+    mov w19, w0
+    mrs x20, daif
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+    adr x1, arena_bitmap
+    ldr w2, [x1]
+    bic w2, w2, w19
+    str w2, [x1]
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    ldr x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+.Lfree_mask_noop:
+    ret
+.size sched_free_arena_mask, . - sched_free_arena_mask
+
+.global sched_free_tcb_arena
+.type sched_free_tcb_arena, %function
+
+// ABI: TCB pointer in x0. Releases owned arena slots and clears TCB arena bounds. Preserves DAIF and callee-saved registers.
+sched_free_tcb_arena:
+    cbz x0, .Lfree_tcb_noop
+    stp x19, x20, [sp, #-32]!
+    str x30, [sp, #16]
+    mov x19, x0
+    mrs x20, daif
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+    ldr w1, [x19, #TCB_ARENA_MASK]
+    str wzr, [x19, #TCB_ARENA_MASK]
+    stp xzr, xzr, [x19, #TCB_ARENA_BASE]
+    adr x2, arena_bitmap
+    ldr w3, [x2]
+    bic w3, w3, w1
+    str w3, [x2]
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    ldr x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+.Lfree_tcb_noop:
+    ret
+.size sched_free_tcb_arena, . - sched_free_tcb_arena
+
+.global sched_get_arena_mask
+.type sched_get_arena_mask, %function
+
+// ABI: Returns active 4-bit arena slot mask in w0. Clobbers x1.
+sched_get_arena_mask:
+    adr x1, arena_bitmap
+    ldar w0, [x1]
+    ret
+.size sched_get_arena_mask, . - sched_get_arena_mask
+
+.global sched_wait
+.type sched_wait, %function
+
+// ABI: Target ID in x0 (-1 for any, or 4..7), status out ptr in x1 (or 0), flag match in w2 (0 = shell, 2 = EL0). Returns reaped ID or -1 in x0. Preserves DAIF and callee-saved registers.
+sched_wait:
+    stp x19, x20, [sp, #-64]!
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x30, [sp, #48]
+    mov x19, x0
+    mov x20, x1
+    orr w21, w2, #1
+    cmn x19, #1
+    b.eq .Lwait_loop
+    cmp x19, #FIRST_DYNAMIC
+    b.lo .Lwait_err
+    cmp x19, #MAX_TASKS
+    b.hs .Lwait_err
+
+.Lwait_loop:
+    mrs x22, daif
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+    mrs x23, tpidr_el1
+    adr x1, tcb_table
+    mov x2, #FIRST_DYNAMIC
+    mov w24, #0
+.Lwait_scan:
+    cmn x19, #1
+    b.eq .Lwait_check_slot
+    cmp x2, x19
+    b.ne .Lwait_next_slot
+.Lwait_check_slot:
+    add x3, x1, x2, lsl #TCB_SHIFT
+    ldr x4, [x3, #TCB_STATE]
+    cbz x4, .Lwait_next_slot
+    ldr x5, [x3, #TCB_PARENT]
+    cmp x5, x23
+    b.ne .Lwait_next_slot
+    ldr w6, [x3, #TCB_SPAWN_FLAGS]
+    and w6, w6, #3
+    cmp w6, w21
+    b.ne .Lwait_next_slot
+    cmp x4, #ZOMBIE
+    b.eq .Lwait_reap
+    mov w24, #1
+.Lwait_next_slot:
+    add x2, x2, #1
+    cmp x2, #MAX_TASKS
+    b.lo .Lwait_scan
+
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x22
+    isb
+    cbz w24, .Lwait_err
+    mov x0, #1
+    bl sched_sleep
+    b .Lwait_loop
+
+.Lwait_reap:
+    mov x24, x2
+    ldr x25, [x3, #TCB_EXIT_CODE]
+    str xzr, [x3, #TCB_STATE]
+    str xzr, [x3, #TCB_PARENT]
+    str wzr, [x3, #TCB_SPAWN_FLAGS]
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x22
+    isb
+    cbz x20, .Lwait_ok
+    str x25, [x20]
+.Lwait_ok:
+    mov x0, x24
+    b .Lwait_ret
+.Lwait_err:
+    mov x0, #-1
+.Lwait_ret:
+    ldp x25, x30, [sp, #48]
+    ldp x23, x24, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #64
+    ret
+.size sched_wait, . - sched_wait
+
+.global sched_detach_el0_children
+.type sched_detach_el0_children, %function
+
+// ABI: Parent TCB pointer in x0. Reaps ZOMBIE and detaches live EL0-spawned children. Preserves DAIF and callee-saved registers.
+sched_detach_el0_children:
+    cbz x0, .Ldetach_noop
+    stp x19, x20, [sp, #-32]!
+    str x30, [sp, #16]
+    mov x19, x0
+    mrs x20, daif
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+    adr x1, tcb_table
+    mov x2, #FIRST_DYNAMIC
+.Ldetach_scan:
+    add x3, x1, x2, lsl #TCB_SHIFT
+    ldr x4, [x3, #TCB_STATE]
+    cbz x4, .Ldetach_next
+    ldr x5, [x3, #TCB_PARENT]
+    cmp x5, x19
+    b.ne .Ldetach_next
+    ldr w6, [x3, #TCB_SPAWN_FLAGS]
+    and w6, w6, #3
+    cmp w6, #3
+    b.ne .Ldetach_next
+    str xzr, [x3, #TCB_PARENT]
+    str wzr, [x3, #TCB_SPAWN_FLAGS]
+    cmp x4, #ZOMBIE
+    b.ne .Ldetach_next
+    str xzr, [x3, #TCB_STATE]
+.Ldetach_next:
+    add x2, x2, #1
+    cmp x2, #MAX_TASKS
+    b.lo .Ldetach_scan
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    ldr x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+.Ldetach_noop:
+    ret
+.size sched_detach_el0_children, . - sched_detach_el0_children
