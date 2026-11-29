@@ -199,13 +199,17 @@ blk_write_sector:
     b .Lblk_rw
 .size blk_write_sector, . - blk_write_sector
 
-// ABI: Sector in x0, buffer in x1, request type in w2. Returns 0 or -1 in x0. Clobbers caller-saved registers and NZCV.
+// ABI: Sector in x0, buffer in x1, request type in w2. Returns 0 or -1 in x0. Preserves DAIF; clobbers caller-saved registers and NZCV.
 .Lblk_rw:
-    stp x19, x20, [sp, #-32]!
-    stp x21, x30, [sp, #16]
+    stp x19, x20, [sp, #-48]!
+    stp x21, x22, [sp, #16]
+    stp x29, x30, [sp, #32]
     mov x19, x0
     mov x20, x1
     mov w21, w2
+    mrs x22, daif
+    msr daifset, #2
+    isb
     adr x0, blk_lock
     bl spin_lock
     adr x3, blk_present
@@ -288,9 +292,12 @@ blk_write_sector:
 .Lunlock:
     adr x0, blk_lock
     bl spin_unlock
+    msr daif, x22
+    isb
     mov x0, x19
-    ldp x21, x30, [sp, #16]
-    ldp x19, x20, [sp], #32
+    ldp x29, x30, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #48
     ret
 
 .global blk_get_info
