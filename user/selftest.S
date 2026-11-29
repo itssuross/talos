@@ -8,6 +8,12 @@
 .equ SYS_SLEEP,     8
 .equ SYS_BLK_READ,  9
 .equ SYS_BLK_WRITE, 10
+.equ SYS_CREATE,    12
+.equ SYS_FD_WRITE,  13
+.equ SYS_UNLINK,    14
+.equ SYS_GETPID,    15
+.equ SYS_SPAWN,     16
+.equ SYS_WAIT,      17
 
 .section .text.entry, "ax"
 .global _start
@@ -219,6 +225,328 @@ _start:
     cmp x0, #2
     b.lo .Lfail
 
+    mov x20, #19
+    mov x8, #SYS_GETPID
+    svc #0
+    cmp x0, #8
+    b.hs .Lfail
+    mov x8, #18
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+
+    mov x20, #20
+    movz x0, #0x4008, lsl #16
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    movz x0, #0x4040, lsl #16
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    adr x0, .Lmissing
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    adr x0, .Lmotd
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #99
+    mov x1, #0
+    mov x8, #SYS_WAIT
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #1
+    mov x1, #0
+    mov x8, #SYS_WAIT
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #-1
+    add x1, sp, #1
+    mov x8, #SYS_WAIT
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #-1
+    movz x1, #0x4008, lsl #16
+    mov x8, #SYS_WAIT
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+
+    mov x20, #21
+    adr x0, .Lmotd
+    mov x8, #SYS_OPEN
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Labout
+    mov x8, #SYS_OPEN
+    svc #0
+    cmp x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    mov x1, sp
+    mov x2, #10
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #10
+    b.ne .Lfail
+    adr x0, .Lreader
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    adr x0, .Lreader
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    cmp x0, x21
+    b.eq .Lfail
+    mov x22, x0
+    mov x0, #1
+    mov x8, #SYS_SLEEP
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    add x1, sp, #32
+    mov x2, #9
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #9
+    b.ne .Lfail
+    ldr x2, [sp, #32]
+    adr x3, .Lmotd_slice
+    ldr x4, [x3]
+    cmp x2, x4
+    b.ne .Lfail
+    ldrb w2, [sp, #40]
+    cmp w2, #' '
+    b.ne .Lfail
+    mov x0, #-1
+    stp x0, x0, [sp, #16]
+    mov x0, x21
+    add x1, sp, #16
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    mov x0, x22
+    add x1, sp, #24
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x22
+    b.ne .Lfail
+    ldp x2, x3, [sp, #16]
+    orr x2, x2, x3
+    cbnz x2, .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #1
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x20, #22
+    movz x0, #0x4008, lsl #16
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    movz x0, #0x4040, lsl #16
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    adr x0, .Lmotd
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    adr x0, .Ldisk_empty
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    movz x0, #0x4008, lsl #16
+    mov x8, #SYS_UNLINK
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    adr x0, .Lmotd
+    mov x8, #SYS_UNLINK
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    adr x0, .Ldisk_missing
+    mov x8, #SYS_UNLINK
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    adr x0, .Lmotd
+    mov x8, #SYS_OPEN
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    mov x1, sp
+    mov x2, #4
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x20, #23
+    adr x0, .Ldisk_self
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    movz x1, #0x4008, lsl #16
+    mov x2, #8
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    movz x1, #0x4040, lsl #16
+    mov x2, #0
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    mov x1, sp
+    mov x2, #4097
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    adr x1, .Ldisk_part1
+    mov x2, #9
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #9
+    b.ne .Lfail
+    mov x0, #0
+    adr x1, .Ldisk_part2
+    mov x2, #7
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #7
+    b.ne .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_self
+    mov x8, #SYS_OPEN
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    mov x1, sp
+    mov x2, #4
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    stp xzr, xzr, [sp, #64]
+    mov x0, #0
+    add x1, sp, #64
+    mov x2, #32
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #16
+    b.ne .Lfail
+    ldp x2, x3, [sp, #64]
+    adr x4, .Ldisk_expected
+    ldp x4, x5, [x4]
+    cmp x2, x4
+    ccmp x3, x5, #0, eq
+    b.ne .Lfail
+    mov x0, #0
+    add x1, sp, #64
+    mov x2, #16
+    mov x8, #SYS_READ
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_self
+    mov x8, #SYS_UNLINK
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_self
+    mov x8, #SYS_OPEN
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+
+    mov x20, #24
+    adr x0, .Ldisk_boot
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    adr x1, .Lpersist_data
+    mov x2, #17
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #17
+    b.ne .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_boot
+    mov x8, #SYS_OPEN
+    svc #0
+    cbnz x0, .Lfail
+    stp xzr, xzr, [sp, #96]
+    str xzr, [sp, #112]
+    mov x0, #0
+    add x1, sp, #96
+    mov x2, #32
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #17
+    b.ne .Lfail
+    ldp x2, x3, [sp, #96]
+    adr x4, .Lpersist_data
+    ldp x4, x5, [x4]
+    cmp x2, x4
+    ccmp x3, x5, #0, eq
+    b.ne .Lfail
+    ldrb w2, [sp, #112]
+    cmp w2, #10
+    b.ne .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+
     adr x0, .Lpass_msg
     mov x1, #(.Lpass_end - .Lpass_msg)
     mov x8, #SYS_WRITE
@@ -240,12 +568,37 @@ _start:
 .size _start, . - _start
 
 .section .rodata, "a"
+.balign 8
+.Lmotd_slice:
+    .ascii " TalosFS "
+.balign 8
+.Ldisk_expected:
+    .ascii "TalosDisk-RW-OK!"
+.balign 8
+.Lpersist_data:
+    .ascii "EL0-PERSIST-V110\n"
+.Ldisk_part1:
+    .ascii "TalosDisk"
+.Ldisk_part2:
+    .ascii "-RW-OK!"
 .Lmotd:
     .asciz "motd.txt"
+.Labout:
+    .asciz "about.txt"
+.Lreader:
+    .asciz "reader.bin"
 .Lmissing:
     .asciz "missing.txt"
+.Ldisk_empty:
+    .asciz "/disk/"
+.Ldisk_missing:
+    .asciz "/disk/nofile.txt"
+.Ldisk_self:
+    .asciz "/disk/self.txt"
+.Ldisk_boot:
+    .asciz "/disk/el0boot.txt"
 .Lpass_msg:
-    .ascii "selftest.elf: 18/18 adversarial ABI checks passed!\n"
+    .ascii "selftest.elf: 24/24 adversarial ABI checks passed!\n"
 .Lpass_end:
 .Lfail_msg:
     .ascii "selftest.elf: FAILED check\n"
