@@ -137,13 +137,51 @@ uart_getc:
     ret
 .size uart_getc, . - uart_getc
 
+// ABI: Called with uart_rx_lock held and IRQs masked. Drains PL011 RX FIFO into uart_rx_buf (discarding overflow) and consumes 0x03 (clearing buffered bytes). Returns 1 if 0x03 seen, else 0 in x0. Clobbers x0–x7 and NZCV.
+.Luart_drain_fg:
+    mov x0, #0
+    mov x1, #UART0_BASE
+    adrp x2, uart_rx_count
+    add x2, x2, :lo12:uart_rx_count
+    adrp x3, uart_rx_tail
+    add x3, x3, :lo12:uart_rx_tail
+    adrp x4, uart_rx_buf
+    add x4, x4, :lo12:uart_rx_buf
+.Ldrain_fg_loop:
+    ldr w5, [x1, #UART_FR]
+    tbnz w5, #UART_RXFE, .Ldrain_fg_done
+    ldr w5, [x1, #UART_DR]
+    and w5, w5, #0xff
+    cmp w5, #3
+    b.eq .Ldrain_fg_hit
+    ldr w6, [x2]
+    cmp w6, #UART_RX_SIZE
+    b.hs .Ldrain_fg_loop
+    ldr w7, [x3]
+    strb w5, [x4, w7, uxtw]
+    add w7, w7, #1
+    and w7, w7, #UART_RX_MASK
+    str w7, [x3]
+    add w6, w6, #1
+    str w6, [x2]
+    b .Ldrain_fg_loop
+.Ldrain_fg_hit:
+    adrp x5, uart_rx_head
+    add x5, x5, :lo12:uart_rx_head
+    str wzr, [x5]
+    str wzr, [x3]
+    str wzr, [x2]
+    mov x0, #1
+.Ldrain_fg_done:
+    ret
+
 .global uart_try_getc
 .type uart_try_getc, %function
 
-// ABI: Non-blocking RX poll; returns 0–255 in x0 or -1 when empty. Preserves DAIF and callee-saved registers.
+// ABI: Non-blocking RX poll; returns 0–255 in x0 or -1 when empty. Intercepts 0x03 (Ctrl+C) as SIGINT when shell_fg_pid >= 0. Preserves DAIF and callee-saved registers.
 uart_try_getc:
     stp x19, x20, [sp, #-32]!
-    str x30, [sp, #16]
+    stp x21, x30, [sp, #16]
     mrs x19, daif
     msr daifset, #2
     isb
@@ -151,6 +189,14 @@ uart_try_getc:
     add x0, x0, :lo12:uart_rx_lock
     bl spin_lock
 
+    adrp x0, shell_fg_pid
+    add x0, x0, :lo12:shell_fg_pid
+    ldar x21, [x0]
+    tbnz x21, #63, .Ltry_pop_buf
+    bl .Luart_drain_fg
+    cbnz x0, .Ltry_ctrl_c
+
+.Ltry_pop_buf:
     adrp x1, uart_rx_count
     add x1, x1, :lo12:uart_rx_count
     ldr w2, [x1]
@@ -169,12 +215,28 @@ uart_try_getc:
     b .Ltry_unlock
 
 .Ltry_hw:
+    tbz x21, #63, .Ltry_empty
     mov x1, #UART0_BASE
     ldr w0, [x1, #UART_FR]
     tbnz w0, #UART_RXFE, .Ltry_empty
     ldr w0, [x1, #UART_DR]
     and x20, x0, #0xff
     b .Ltry_unlock
+
+.Ltry_ctrl_c:
+    adrp x0, uart_rx_lock
+    add x0, x0, :lo12:uart_rx_lock
+    bl spin_unlock
+    msr daif, x19
+    isb
+    mov x0, x21
+    mov x1, #2 // SIGINT
+    bl sched_send_signal
+    mov x0, #-1
+    ldp x21, x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+    ret
+
 .Ltry_empty:
     mov x20, #-1
 .Ltry_unlock:
@@ -184,7 +246,7 @@ uart_try_getc:
     msr daif, x19
     isb
     mov x0, x20
-    ldr x30, [sp, #16]
+    ldp x21, x30, [sp, #16]
     ldp x19, x20, [sp], #32
     ret
 .size uart_try_getc, . - uart_try_getc
@@ -192,7 +254,7 @@ uart_try_getc:
 .global uart_poll_ctrl_c
 .type uart_poll_ctrl_c, %function
 
-// ABI: IRQ-safe non-blocking PL011 RX poll; buffers normal bytes and consumes 0x03 (Ctrl+C). Returns 1 if Ctrl+C seen, else 0. Preserves DAIF and callee-saved registers.
+// ABI: IRQ-safe non-blocking PL011 RX poll; drains FIFO (discarding overflow) and consumes 0x03 (Ctrl+C). Returns 1 if Ctrl+C seen, else 0. Preserves DAIF and callee-saved registers.
 uart_poll_ctrl_c:
     stp x19, x20, [sp, #-32]!
     str x30, [sp, #16]
@@ -202,36 +264,8 @@ uart_poll_ctrl_c:
     adrp x0, uart_rx_lock
     add x0, x0, :lo12:uart_rx_lock
     bl spin_lock
-
-    mov x20, #0
-    mov x1, #UART0_BASE
-    adrp x2, uart_rx_count
-    add x2, x2, :lo12:uart_rx_count
-    adrp x3, uart_rx_tail
-    add x3, x3, :lo12:uart_rx_tail
-    adrp x4, uart_rx_buf
-    add x4, x4, :lo12:uart_rx_buf
-.Lpoll_cc_loop:
-    ldr w5, [x1, #UART_FR]
-    tbnz w5, #UART_RXFE, .Lpoll_cc_done
-    ldr w6, [x2]
-    cmp w6, #UART_RX_SIZE
-    b.hs .Lpoll_cc_done
-    ldr w5, [x1, #UART_DR]
-    and w5, w5, #0xff
-    cmp w5, #3
-    b.eq .Lpoll_cc_hit
-    ldr w7, [x3]
-    strb w5, [x4, w7, uxtw]
-    add w7, w7, #1
-    and w7, w7, #UART_RX_MASK
-    str w7, [x3]
-    add w6, w6, #1
-    str w6, [x2]
-    b .Lpoll_cc_loop
-.Lpoll_cc_hit:
-    mov x20, #1
-.Lpoll_cc_done:
+    bl .Luart_drain_fg
+    mov x20, x0
     adrp x0, uart_rx_lock
     add x0, x0, :lo12:uart_rx_lock
     bl spin_unlock
