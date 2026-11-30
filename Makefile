@@ -68,9 +68,18 @@ test: all $(DISK)
 		( tries=0; until grep -q '^talos> ' $(BUILD)/test.log; do \
 			tries=$$((tries + 1)); test $$tries -lt 100 || exit 1; sleep 0.05; \
 		  done; sleep 0.15; printf 'ticks\n\033[A\nuptime\nuser\nuser fault\n'; \
-		  printf 'help\nversion\ninfo\ncpuinfo\nmmu\nblkinfo\nblkwrite 0 TalosDiskOK\nblkread 0\nls /disk\nexec blktest.bin\nexec hello.bin > sector:2\nblkread 2\nls\ncat motd.txt\nexec sysinfo.elf\nexec echo.elf\nhello-stdin\nexec echo.elf < motd.txt\n'; \
-		  printf 'mkfs\nwrite /disk/note.txt PersistShellOK\ncat motd.txt > /disk/motd.copy\nls /disk\ncat /disk/note.txt\ncat /disk/motd.copy\nexec reader.bin &\nexec hello.bin &\nwait\nexec selftest.elf\nexec /disk/bigbss.elf\nrm /disk/bigbss.elf\nboguscmd > /disk/note.txt\ncat missing.txt > /disk/note.txt\nexec motd.txt > /disk/note.txt\ncat /disk/note.txt\nexec fault.bin > /disk/fault.out\ncat /disk/fault.out\nrm /disk/fault.out\nexec reader.bin\nexec hello.bin\nexec fault.bin\n'; \
-		  printf 'exec spinner.bin &\njobs\nkill 0\nkill 4\nkill 6\nwait 6\nexec spinner.bin &\nkill 6 KILL\nwait 6\nexec spinner.bin &\nfg 6\n'; \
+		  tries=0; until grep -q 'EL0t fault isolated; returned to shell\.' $(BUILD)/test.log; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; printf 'help\nversion\ninfo\ncpuinfo\nmmu\nblkinfo\nblkwrite 0 TalosDiskOK\nblkread 0\nls /disk\nexec blktest.bin\nexec hello.bin > sector:2\nblkread 2\nls\ncat motd.txt\nexec sysinfo.elf\nexec echo.elf\nhello-stdin\nexec echo.elf < motd.txt\n'; \
+		  tries=0; until test "$$(grep -Fc 'echo.elf: line echoed, exiting!' $(BUILD)/test.log)" -ge 2; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; printf 'mkfs\nwrite /disk/note.txt PersistShellOK\ncat motd.txt > /disk/motd.copy\nls /disk\ncat /disk/note.txt\ncat /disk/motd.copy\nexec reader.bin &\nexec hello.bin &\nwait\nexec selftest.elf\n'; \
+		  tries=0; until grep -Fq 'selftest.elf: 35/35 adversarial ABI checks passed!' $(BUILD)/test.log; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; printf 'exec /disk/bigbss.elf\nrm /disk/bigbss.elf\nboguscmd > /disk/note.txt\ncat missing.txt > /disk/note.txt\nexec motd.txt > /disk/note.txt\ncat /disk/note.txt\nexec fault.bin > /disk/fault.out\ncat /disk/fault.out\nrm /disk/fault.out\n'; \
+		  tries=0; until grep -Fq 'Removed /disk/fault.out.' $(BUILD)/test.log; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; printf 'exec reader.bin\nexec hello.bin\nexec fault.bin\nexec spinner.bin &\njobs\nkill 0\nkill 4\nkill 6\nwait 6\nexec spinner.bin &\nkill 6 KILL\nwait 6\nexec spinner.bin &\nfg 6\n'; \
 		  tries=0; until grep -q '^talos> fg 6' $(BUILD)/test.log; do \
 			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
 		  done; sleep 0.1; printf '\003'; \
@@ -79,8 +88,20 @@ test: all $(DISK)
 		  done; printf 'exec spinner.bin\n'; \
 		  tries=0; until grep -Eq '^talos> exec spinner\.bin[[:space:]]*$$' $(BUILD)/test.log; do \
 			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
-		  done; sleep 0.1; printf '\003'; \
+		  done; sleep 0.05; i=0; while test $$i -lt 18; do printf 'AAAAAAAAAAAAAAAA'; sleep 0.015; i=$$((i + 1)); done; printf '\003'; \
 		  tries=0; until grep -Fq 'Exited with code: 130' $(BUILD)/test.log; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; printf 'exec echo.elf\n'; \
+		  tries=0; until test "$$(grep -Fc 'echo.elf: ready for stdin' $(BUILD)/test.log)" -ge 3; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; printf 'x'; sleep 0.02; printf '\003'; \
+		  tries=0; until test "$$(grep -Fc 'Exited with code: 130' $(BUILD)/test.log)" -ge 2; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; printf 'exec echo.elf &\nfg 6\n'; \
+		  tries=0; until test "$$(grep -Fc 'echo.elf: ready for stdin' $(BUILD)/test.log)" -ge 4; do \
+			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
+		  done; sleep 0.05; printf 'x\003'; \
+		  tries=0; until test "$$(grep -Fc 'Task 6 exited with code: 130' $(BUILD)/test.log)" -ge 2; do \
 			tries=$$((tries + 1)); test $$tries -lt 150 || exit 1; sleep 0.05; \
 		  done; printf 'top\nqyield\ntasks\npeek 0x40080000\nreboot\n'; \
 		  tries=0; until test "$$(grep -Fc "Type 'help' for available commands." $(BUILD)/test.log)" -ge 2 && tail -n 1 $(BUILD)/test.log | grep -q '^talos> '; do \
@@ -89,8 +110,8 @@ test: all $(DISK)
 		perl -e 'alarm 20; exec @ARGV' $(QEMU) $(QEMU_FLAGS) -kernel $(ELF) >$(BUILD)/test.log 2>&1 || status=$$?; \
 		cat $(BUILD)/test.log; \
 		test "$$status" -eq 0 && \
-		grep -Fq "Talos v1.2.0 (aarch64-virt)" $(BUILD)/test.log && \
-		grep -Fq "Talos v1.2.0 (aarch64-virt) - Pure AArch64 Assembly Microkernel" $(BUILD)/test.log && \
+		grep -Fq "Talos v1.2.1 (aarch64-virt)" $(BUILD)/test.log && \
+		grep -Fq "Talos v1.2.1 (aarch64-virt) - Pure AArch64 Assembly Microkernel" $(BUILD)/test.log && \
 		grep -Fq "ABI: v1.2 (21 syscalls, EL1 MMU 4KiB/39-bit, GICv2, 4-core SMP, VirtIO-Blk, TalosDiskFS, ELF64, Pipes, Signals)" $(BUILD)/test.log && \
 		grep -q "^talos> help" $(BUILD)/test.log && \
 		grep -q "^Commands: .*version.*cpuinfo.*top.*jobs.*fg \[id\].*kill <pid> \[sig\].*ls.*cat <file>.*mkfs.*exec <file>.*user \[fault\]" $(BUILD)/test.log && \
@@ -114,9 +135,9 @@ test: all $(DISK)
 		grep -q "Welcome to TalosFS" $(BUILD)/test.log && \
 		test "$$(grep -Fc 'Welcome to TalosFS' $(BUILD)/test.log)" -ge 5 && \
 		grep -q '^sysinfo\.elf: ELF64 PT_LOAD + \.bss zeroing verified!' $(BUILD)/test.log && \
-		grep -q '^echo\.elf: line echoed, exiting!' $(BUILD)/test.log && \
+		test "$$(grep -Fc 'echo.elf: line echoed, exiting!' $(BUILD)/test.log)" -eq 2 && \
 		grep -q '^hello-stdin[[:space:]]*$$' $(BUILD)/test.log && \
-		grep -Fq "selftest.elf: 33/33 adversarial ABI checks passed!" $(BUILD)/test.log && \
+		grep -Fq "selftest.elf: 35/35 adversarial ABI checks passed!" $(BUILD)/test.log && \
 		grep -Fq "bigbss.elf: Slot 1 .bss intact across SYS_SPAWN!" $(BUILD)/test.log && \
 		awk '/^talos> exec (sysinfo|echo|selftest|\/disk\/bigbss)\.elf[[:space:]]*$$/ { pending = 1; next } \
 			/^talos> / { pending = 0 } pending && /^Exited with code: 0[[:space:]]*$$/ { ok++; pending = 0 } \
@@ -143,14 +164,14 @@ test: all $(DISK)
 		grep -Fq "Task 6 exited with code: 143" $(BUILD)/test.log && \
 		grep -Fq "Sent signal 9 to task 6." $(BUILD)/test.log && \
 		grep -Fq "Task 6 exited with code: 137" $(BUILD)/test.log && \
-		grep -Fq "Task 6 exited with code: 130" $(BUILD)/test.log && \
-		grep -Fq "Exited with code: 130" $(BUILD)/test.log && \
+		test "$$(grep -Fc 'Task 6 exited with code: 130' $(BUILD)/test.log)" -ge 2 && \
+		test "$$(grep -Fc 'Exited with code: 130' $(BUILD)/test.log)" -ge 2 && \
 		grep -Fq "Exited with code: 0" $(BUILD)/test.log && \
 		grep -Fq "Exited with code: -1" $(BUILD)/test.log && \
 		grep -Fq "EL0t user process exited with code: 0" $(BUILD)/test.log && \
 		grep -Eq "^\[EL0 fault\] ESR_EL1=0x000000009[23][[:xdigit:]]{6} ELR_EL1=0x0000000040200004 FAR_EL1=0x0000000040080000" $(BUILD)/test.log && \
 		grep -q "EL0t fault isolated; returned to shell." $(BUILD)/test.log && \
-		grep -Fq "Talos v1.2.0 top - uptime " $(BUILD)/test.log && \
+		grep -Fq "Talos v1.2.1 top - uptime " $(BUILD)/test.log && \
 		grep -Fq "EL0t Arena: " $(BUILD)/test.log && \
 		grep -Fq "DiskFS: MOUNTED (" $(BUILD)/test.log && \
 		grep -Fq "Yielded CPU to scheduler." $(BUILD)/test.log && \
