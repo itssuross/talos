@@ -25,6 +25,8 @@
 .equ SYS_GETPID,       15
 .equ SYS_SPAWN,        16
 .equ SYS_WAIT,         17
+.equ SYS_PIPE,         18
+.equ SYS_DUP2,         19
 .equ SYS_WRITE_MAX,    256
 .equ SYS_OPEN_MAX_LEN, 64
 .equ SYS_READ_MAX,     4096
@@ -33,6 +35,8 @@
 .equ FD_RAMFS,         1
 .equ FD_DISK_RO,       2
 .equ FD_DISK_RW,       3
+.equ FD_PIPE_RD,       4
+.equ FD_PIPE_WR,       5
 
 .section .text, "ax"
 .global user_exec
@@ -66,9 +70,17 @@ user_exec:
 .Lexec_arena_set:
 
     add x2, x3, #TCB_FD_TABLE
-    mov x4, #6
+    mov x4, #FD_MAX
 .Lzero_fds:
-    stp xzr, xzr, [x2], #16
+    ldr x5, [x2, #0]
+    cmp x5, #FD_PIPE_RD
+    b.eq .Lkeep_fd
+    cmp x5, #FD_PIPE_WR
+    b.eq .Lkeep_fd
+    str xzr, [x2, #0]
+    stp xzr, xzr, [x2, #8]
+.Lkeep_fd:
+    add x2, x2, #FD_ENTRY_SIZE
     subs x4, x4, #1
     b.ne .Lzero_fds
 
@@ -120,16 +132,12 @@ user_exit_to_kernel:
     mrs x1, tpidr_el1
     str x0, [x1, #TCB_EXIT_CODE]
     str xzr, [x1, #TCB_IS_USER]
-    add x2, x1, #TCB_FD_TABLE
-    mov x3, #6
-.Lexit_clear_fds:
-    stp xzr, xzr, [x2], #16
-    subs x3, x3, #1
-    b.ne .Lexit_clear_fds
     ldr x2, [x1, #TCB_USER_RET_SP]
     mov sp, x2
     mov x19, x0
     mov x20, x1
+    mov x0, x20
+    bl sched_close_tcb_fds
     mov x0, x20
     bl sched_detach_el0_children
     mov x0, x20
@@ -199,6 +207,10 @@ syscall_dispatch:
     b.eq .Lsys_spawn
     cmp x8, #SYS_WAIT
     b.eq .Lsys_wait
+    cmp x8, #SYS_PIPE
+    b.eq .Lsys_pipe
+    cmp x8, #SYS_DUP2
+    b.eq .Lsys_dup2
 
 .Lsys_invalid:
     mov x0, #-1
@@ -354,18 +366,24 @@ syscall_dispatch:
     add x20, x20, x3
     ldr x5, [x20, #0]
     cmp x5, #FD_DISK_RW
+    b.eq .Lfd_write_bounds
+    cmp x5, #FD_PIPE_WR
     b.ne .Lsys_invalid
 
+.Lfd_write_bounds:
     cmp x1, x23
     b.lo .Lsys_invalid
     cmp x1, x24
     b.hs .Lsys_invalid
     cmp x2, #SYS_READ_MAX
     b.hi .Lsys_invalid
-    adds x5, x1, x2
+    adds x6, x1, x2
     b.cs .Lsys_invalid
-    cmp x5, x24
+    cmp x6, x24
     b.hi .Lsys_invalid
+
+    cmp x5, #FD_PIPE_WR
+    b.eq .Lfd_write_pipe
 
     mov x3, x2
     mov x2, x1
@@ -375,6 +393,13 @@ syscall_dispatch:
     ldr x1, [x20, #16]
     add x1, x1, x0
     str x1, [x20, #16]
+    str x0, [x19, #0]
+    b .Lsys_done
+
+.Lfd_write_pipe:
+    ldr x0, [x20, #8]
+    bl pipe_write
+    tbnz x0, #63, .Lsys_invalid
     str x0, [x19, #0]
     b .Lsys_done
 
@@ -413,6 +438,10 @@ syscall_dispatch:
     cmp x6, x24
     b.hi .Lsys_invalid
 
+    cmp x5, #FD_PIPE_WR
+    b.eq .Lsys_invalid
+    cmp x5, #FD_PIPE_RD
+    b.eq .Lread_pipe
     cmp x5, #FD_RAMFS
     b.ne .Lread_disk
 
@@ -442,6 +471,13 @@ syscall_dispatch:
     str xzr, [x19, #0]
     b .Lsys_done
 
+.Lread_pipe:
+    ldr x0, [x20, #8]
+    bl pipe_read
+    tbnz x0, #63, .Lsys_invalid
+    str x0, [x19, #0]
+    b .Lsys_done
+
 .Lread_disk:
     mov x3, x2
     mov x2, x1
@@ -462,10 +498,21 @@ syscall_dispatch:
     lsl x1, x1, #3 // fd * 24
     add x2, x22, #TCB_FD_TABLE
     add x2, x2, x1
-    ldr x3, [x2, #0]
+    ldp x3, x0, [x2, #0]
     cbz x3, .Lsys_invalid
     str xzr, [x2, #0]
     stp xzr, xzr, [x2, #8]
+    cmp x3, #FD_PIPE_RD
+    b.eq .Lclose_pipe_rd
+    cmp x3, #FD_PIPE_WR
+    b.ne .Lclose_done
+    mov w1, #1
+    bl pipe_close_end
+    b .Lclose_done
+.Lclose_pipe_rd:
+    mov w1, #0
+    bl pipe_close_end
+.Lclose_done:
     str xzr, [x19, #0]
     b .Lsys_done
 
@@ -524,6 +571,119 @@ syscall_dispatch:
     str x2, [x21]
 .Lwait_store_pid:
     str x0, [x19, #0]
+    b .Lsys_done
+
+.Lsys_pipe:
+    ldr x20, [x19, #0]
+    tst x20, #7
+    b.ne .Lsys_invalid
+    cmp x20, x23
+    b.lo .Lsys_invalid
+    sub x2, x24, #16
+    cmp x20, x2
+    b.hi .Lsys_invalid
+
+    add x1, x22, #TCB_FD_TABLE
+    mov x2, #0
+    mov x21, #-1
+    mov x23, #-1
+.Lpipe_find_fds:
+    ldr x3, [x1, #0]
+    cbnz x3, .Lpipe_next_fd
+    tbnz x21, #63, .Lpipe_set_rd
+    mov x23, x2
+    b .Lpipe_have_fds
+.Lpipe_set_rd:
+    mov x21, x2
+.Lpipe_next_fd:
+    add x1, x1, #FD_ENTRY_SIZE
+    add x2, x2, #1
+    cmp x2, #FD_MAX
+    b.lo .Lpipe_find_fds
+    b .Lsys_invalid
+
+.Lpipe_have_fds:
+    bl pipe_create
+    tbnz x0, #63, .Lsys_invalid
+
+    add x3, x21, x21, lsl #1
+    lsl x3, x3, #3
+    add x1, x22, #TCB_FD_TABLE
+    add x1, x1, x3
+    mov x2, #FD_PIPE_RD
+    str x2, [x1, #0]
+    str x0, [x1, #8]
+    str xzr, [x1, #16]
+
+    add x3, x23, x23, lsl #1
+    lsl x3, x3, #3
+    add x1, x22, #TCB_FD_TABLE
+    add x1, x1, x3
+    mov x2, #FD_PIPE_WR
+    str x2, [x1, #0]
+    str x0, [x1, #8]
+    str xzr, [x1, #16]
+
+    stp x21, x23, [x20, #0]
+    str xzr, [x19, #0]
+    b .Lsys_done
+
+.Lsys_dup2:
+    ldp x20, x21, [x19, #0]
+    cmp x20, #FD_MAX
+    b.hs .Lsys_invalid
+    cmp x21, #FD_MAX
+    b.hs .Lsys_invalid
+
+    add x3, x20, x20, lsl #1
+    lsl x3, x3, #3
+    add x23, x22, #TCB_FD_TABLE
+    add x23, x23, x3
+    ldr x4, [x23, #0]
+    cbz x4, .Lsys_invalid
+
+    cmp x20, x21
+    b.eq .Ldup2_ret
+
+    cmp x4, #FD_PIPE_RD
+    b.eq .Ldup2_inc_rd
+    cmp x4, #FD_PIPE_WR
+    b.ne .Ldup2_copy
+    ldr x0, [x23, #8]
+    mov w1, #1
+    bl pipe_ref_inc
+    tbnz x0, #63, .Lsys_invalid
+    b .Ldup2_copy
+.Ldup2_inc_rd:
+    ldr x0, [x23, #8]
+    mov w1, #0
+    bl pipe_ref_inc
+    tbnz x0, #63, .Lsys_invalid
+
+.Ldup2_copy:
+    add x3, x21, x21, lsl #1
+    lsl x3, x3, #3
+    add x24, x22, #TCB_FD_TABLE
+    add x24, x24, x3
+    ldp x20, x0, [x24, #0]
+
+    ldp x1, x2, [x23, #0]
+    ldr x3, [x23, #16]
+    stp x1, x2, [x24, #0]
+    str x3, [x24, #16]
+
+    cmp x20, #FD_PIPE_RD
+    b.eq .Ldup2_close_rd
+    cmp x20, #FD_PIPE_WR
+    b.ne .Ldup2_ret
+    mov w1, #1
+    bl pipe_close_end
+    b .Ldup2_ret
+.Ldup2_close_rd:
+    mov w1, #0
+    bl pipe_close_end
+.Ldup2_ret:
+    str x21, [x19, #0]
 
 .Lsys_done:
     ldp x23, x24, [sp, #48]
