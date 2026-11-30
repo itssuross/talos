@@ -1345,6 +1345,101 @@ _start:
     subs x23, x23, #1
     b.ne .Lpipe_reclaim_loop
 
+    mov x20, #34
+    adr x0, .Ldisk_slp21
+    mov x1, #1
+    mov x8, #SYS_CREATE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    adr x1, .Lslp21_img
+    mov x2, #(.Lslp21_end - .Lslp21_img)
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #(.Lslp21_end - .Lslp21_img)
+    b.ne .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_slp21
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    mov x0, x21
+    add x1, sp, #64
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    cbnz x2, .Lfail
+    adr x0, .Ldisk_slp21
+    mov x8, #SYS_UNLINK
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x20, #35
+    adr x0, .Ldisk_slpsig
+    mov x1, #1
+    mov x8, #SYS_CREATE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    adr x1, .Lslpsig_img
+    mov x2, #(.Lslpsig_end - .Lslpsig_img)
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #(.Lslpsig_end - .Lslpsig_img)
+    b.ne .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_slpsig
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    mov x0, #5
+    mov x8, #SYS_SLEEP
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    mov x1, #0
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x8, #SYS_GETTICKS
+    svc #0
+    mov x22, x0
+    mov x0, x21
+    mov x1, #SIGINT
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    add x1, sp, #64
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    cmp x2, #130
+    b.ne .Lfail
+    mov x8, #SYS_GETTICKS
+    svc #0
+    sub x0, x0, x22
+    cmp x0, #50
+    b.hs .Lfail
+    adr x0, .Ldisk_slpsig
+    mov x8, #SYS_UNLINK
+    svc #0
+    cbnz x0, .Lfail
+
     adr x0, .Lpass_msg
     mov x1, #(.Lpass_end - .Lpass_msg)
     mov x8, #SYS_WRITE
@@ -1454,6 +1549,68 @@ _start:
     b .
 .Lspin_end:
 
+.balign 4
+.Lslp21_img:
+    sub sp, sp, #16
+    adr x0, .Lslp21_child
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lslp21_fail
+    mov x19, x0
+    mov x8, #SYS_GETTICKS
+    svc #0
+    mov x20, x0
+    mov x0, #20
+    mov x8, #SYS_SLEEP
+    svc #0
+    cbnz x0, .Lslp21_fail
+    mov x8, #SYS_GETTICKS
+    svc #0
+    sub x21, x0, x20
+    mov x0, x19
+    mov x1, sp
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x19
+    b.ne .Lslp21_fail
+    ldr x0, [sp]
+    cbnz x0, .Lslp21_fail
+    cmp x21, #20
+    b.lo .Lslp21_fail
+    add sp, sp, #16
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+.Lslp21_fail:
+    add sp, sp, #16
+    mov x0, #1
+    mov x8, #SYS_EXIT
+    svc #0
+.Lslp21_child:
+    .asciz "hello.bin"
+.balign 4
+.Lslp21_end:
+
+.balign 4
+.Lslpsig_img:
+    adr x0, .Lslpsig_child
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lslpsig_fail
+    mov x0, #500
+    mov x8, #SYS_SLEEP
+    svc #0
+.Lslpsig_fail:
+    mov x0, #42
+    mov x8, #SYS_EXIT
+    svc #0
+.Lslpsig_child:
+    .asciz "hello.bin"
+.balign 4
+.Lslpsig_end:
+
 .section .bss, "aw", @nobits
 .balign 8
 selftest_bss_guard:
@@ -1512,6 +1669,10 @@ selftest_bss_guard:
     .asciz "/disk/pwrite.bin"
 .Ldisk_spin:
     .asciz "/disk/spin.bin"
+.Ldisk_slp21:
+    .asciz "/disk/slp21.bin"
+.Ldisk_slpsig:
+    .asciz "/disk/slpsig.bin"
 .Lspinner:
     .asciz "spinner.bin"
 .balign 8
@@ -1521,7 +1682,7 @@ selftest_bss_guard:
 .Lpwrite_expected:
     .ascii "PIPE-IPC"
 .Lpass_msg:
-    .ascii "selftest.elf: 33/33 adversarial ABI checks passed!\n"
+    .ascii "selftest.elf: 35/35 adversarial ABI checks passed!\n"
 .Lpass_end:
 .Lfail_msg:
     .ascii "selftest.elf: FAILED check\n"
