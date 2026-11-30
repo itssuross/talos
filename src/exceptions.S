@@ -76,7 +76,7 @@ el0_sync_dispatch:
     stp x29, x30, [sp, #-48]!
     mov x29, sp
     stp x19, x20, [sp, #16]
-    str x21, [sp, #32]
+    stp x21, x22, [sp, #32]
     mov x19, x0
 
     mrs x20, esr_el1
@@ -84,13 +84,24 @@ el0_sync_dispatch:
     cmp x1, #0x15 // SVC from AArch64
     b.ne .Lel0_fault
     bl syscall_dispatch
-    ldr x21, [sp, #32]
+    ldp x21, x22, [sp, #32]
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #48
     ret
 
 .Lel0_fault:
     mrs x21, far_el1
+    mov x22, #0
+    adrp x0, io_hook_tcb
+    ldr x0, [x0, :lo12:io_hook_tcb]
+    mrs x1, tpidr_el1
+    cmp x0, x1
+    b.ne .Lel0_fault_print
+    adrp x0, io_putc_hook
+    add x0, x0, :lo12:io_putc_hook
+    ldr x22, [x0]
+    str xzr, [x0]
+.Lel0_fault_print:
     adrp x0, .Lel0_fault_esr
     add x0, x0, :lo12:.Lel0_fault_esr
     bl uart_puts
@@ -108,6 +119,10 @@ el0_sync_dispatch:
     bl uart_puthex
     mov w0, #'\n'
     bl uart_putc
+    cbz x22, .Lel0_fault_exit
+    adrp x0, io_putc_hook
+    str x22, [x0, :lo12:io_putc_hook]
+.Lel0_fault_exit:
     mov x0, #-1
     b user_exit_to_kernel
 .size el0_sync_dispatch, . - el0_sync_dispatch
@@ -161,6 +176,12 @@ panic_exception:
     cmp x19, x2
     csel x19, x19, x2, le
     mov x20, x1
+    adrp x2, io_putc_hook
+    str xzr, [x2, :lo12:io_putc_hook]
+    adrp x2, io_getc_hook
+    str xzr, [x2, :lo12:io_getc_hook]
+    adrp x2, io_hook_tcb
+    str xzr, [x2, :lo12:io_hook_tcb]
 
     adrp x0, .Lbanner
     add x0, x0, :lo12:.Lbanner
