@@ -37,9 +37,10 @@ irq_disable:
 
 // ABI: Clobbers caller-saved registers and NZCV.
 irq_dispatch:
-    stp x29, x30, [sp, #-32]!
+    stp x29, x30, [sp, #-48]!
     mov x29, sp
     stp x19, x20, [sp, #16]
+    str x21, [sp, #32]
     bl gic_ack_irq
     mov w19, w0
     and w20, w0, #0x3ff
@@ -49,6 +50,18 @@ irq_dispatch:
     cmp w20, #30
     b.ne .Lirq_eoi
     bl timer_irq_handler
+    mrs x0, mpidr_el1
+    and x0, x0, #0xff
+    cbnz x0, .Lirq_schedule
+    adrp x0, shell_fg_pid
+    add x0, x0, :lo12:shell_fg_pid
+    ldar x21, [x0]
+    tbnz x21, #63, .Lirq_schedule
+    bl uart_poll_ctrl_c
+    cbz x0, .Lirq_schedule
+    mov x0, x21
+    mov x1, #2 // SIGINT
+    bl sched_send_signal
     b .Lirq_schedule
 .Lreschedule_ipi:
     mrs x0, mpidr_el1
@@ -63,8 +76,9 @@ irq_dispatch:
     mov w0, w19
     bl gic_eoi_irq
 .Lirq_done:
+    ldr x21, [sp, #32]
     ldp x19, x20, [sp, #16]
-    ldp x29, x30, [sp], #32
+    ldp x29, x30, [sp], #48
     ret
 .size irq_dispatch, . - irq_dispatch
 
