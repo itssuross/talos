@@ -596,7 +596,7 @@ syscall_dispatch:
     mov x0, #0
     ret
 
-// ABI: Image at x0, size in x1, arena_base in x2, arena_end in x3, allow_elf in w4. Returns entry VA or 0 in x0. Clobbers x0–x16 and NZCV.
+// ABI: Image at x0, size in x1, arena_base in x2, arena_end in x3, allow_elf in w4. Returns entry VA (or 0) in x0 and highest loaded VA (or 0) in x1. Clobbers x0–x16 and NZCV.
 .Lload_into_arena:
     cbz x0, .Lload_arena_fail
     cbz x1, .Lload_arena_fail
@@ -652,9 +652,36 @@ syscall_dispatch:
     dsb ish
     isb
     mov x0, x2
+    mov x1, x7
     ret
 .Lload_arena_fail:
     mov x0, #0
+    mov x1, #0
+    ret
+
+// ABI: Arena mask in w0, highest loaded VA in x1. Releases unused middle slots when mask == 0x0f; returns retained mask in w0. Clobbers x0–x3 and NZCV.
+.Ltrim_fg_arena:
+    cmp w0, #0x0f
+    b.ne .Ltrim_fg_ret
+    mov w2, #0
+    movz x3, #0x4028, lsl #16
+    cmp x1, x3
+    b.hi .Ltrim_check_slot2
+    orr w2, w2, #0x02
+.Ltrim_check_slot2:
+    movz x3, #0x4030, lsl #16
+    cmp x1, x3
+    b.hi .Ltrim_do_free
+    orr w2, w2, #0x04
+.Ltrim_do_free:
+    cbz w2, .Ltrim_fg_ret
+    stp x19, x30, [sp, #-16]!
+    bic w19, w0, w2
+    mov w0, w2
+    bl sched_free_arena_mask
+    mov w0, w19
+    ldp x19, x30, [sp], #16
+.Ltrim_fg_ret:
     ret
 
 .global user_exec_image
@@ -695,9 +722,14 @@ user_exec_blob:
     mov w4, w21
     bl .Lload_into_arena
     cbz x0, .Lfg_free_fail
+    mov x19, x0
+    mov w0, w24
+    bl .Ltrim_fg_arena
+    mov w24, w0
     mrs x3, tpidr_el1
     stp x22, x23, [x3, #TCB_ARENA_BASE]
     str w24, [x3, #TCB_ARENA_MASK]
+    mov x0, x19
     sub x1, x23, #0x1, lsl #12
     bl user_exec
     b .Lfg_ret
@@ -835,6 +867,7 @@ user_exec_disk:
     mov w4, #1
     bl .Lload_into_arena
     mov x22, x0
+    str x1, [sp, #80]
 
     add x1, x23, #63
     bic x1, x1, #63
@@ -862,6 +895,10 @@ user_exec_disk:
 
     cbz x22, .Led_free_not_exec
     cbnz w20, .Led_spawn_bg
+    mov w0, w26
+    ldr x1, [sp, #80]
+    bl .Ltrim_fg_arena
+    mov w26, w0
     mrs x3, tpidr_el1
     stp x24, x25, [x3, #TCB_ARENA_BASE]
     str w26, [x3, #TCB_ARENA_MASK]
