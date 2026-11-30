@@ -410,43 +410,63 @@ sched_yield:
 // ABI: Duration in x0. Preserves DAIF and callee-saved registers. Clobbers caller-saved registers and NZCV.
 sched_sleep:
     cbz x0, sched_yield
-    sched_enter
+    movz w1, #SIG_FATAL_MASK
+    b .Lsleep_common
+.size sched_sleep, . - sched_sleep
+
+// ABI: Duration in x0, wake signal mask in w1. Preserves DAIF and callee-saved registers. Clobbers caller-saved registers and NZCV.
+.Lsleep_common:
+    stp x19, x20, [sp, #-48]!
+    stp x21, x22, [sp, #16]
+    stp x23, x30, [sp, #32]
+    mov w23, w1
+    mrs x21, daif
+    msr daifset, #2
+    isb
     mov x22, #MAX_SLEEP_TICKS
     cmp x0, x22
     csel x22, x0, x22, ls
     bl timer_get_ticks
     add x22, x22, x0
+.Lsleep_loop:
     lock_current
     ldr w0, [x20, #TCB_SIG_PENDING]
-    movz w1, #SIG_FATAL_MASK
-    tst w0, w1
-    b.eq .Lsleep_enter
-    adr x0, sched_lock
-    bl spin_unlock
-    b .Lsched_return
-.Lsleep_enter:
+    tst w0, w23
+    b.ne .Lsleep_unlock_ret
+    bl timer_get_ticks
+    sub x0, x0, x22
+    cmp x0, #0
+    b.ge .Lsleep_unlock_ret
     str x22, [x20, #TCB_WAKE_TICK]
     mov x0, #SLEEPING
     str x0, [x20, #TCB_STATE]
     bl .Lreschedule
     ldr w0, [x20, #TCB_AFFINITY]
-    tbnz w0, #31, .Lsched_return
+    tbnz w0, #31, .Lsleep_loop
 .Lfallback_wait:
     ldr w0, [x20, #TCB_SIG_PENDING]
-    movz w1, #SIG_FATAL_MASK
-    tst w0, w1
-    b.ne .Lsched_return
+    tst w0, w23
+    b.ne .Lsleep_ret
     bl timer_get_ticks
     sub x0, x0, x22
     cmp x0, #0
-    b.ge .Lsched_return
+    b.ge .Lsleep_ret
     wfi
     msr daifclr, #2
     isb
     msr daifset, #2
     isb
     b .Lfallback_wait
-.size sched_sleep, . - sched_sleep
+.Lsleep_unlock_ret:
+    adr x0, sched_lock
+    bl spin_unlock
+.Lsleep_ret:
+    msr daif, x21
+    isb
+    ldp x23, x30, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #48
+    ret
 
 .global sched_on_tick
 .type sched_on_tick, %function
@@ -832,18 +852,29 @@ sched_wait:
     cmp x2, #MAX_TASKS
     b.lo .Lwait_scan
 
+    cbz w24, .Lwait_unlock_err
+    ldr w4, [x23, #TCB_SIG_PENDING]
+    bic w4, w4, #(1 << SIGCHLD)
+    str w4, [x23, #TCB_SIG_PENDING]
     adr x0, sched_lock
     bl spin_unlock
     msr daif, x22
     isb
-    cbz w24, .Lwait_err
     ldr w0, [x23, #TCB_SIG_PENDING]
     movz w1, #SIG_FATAL_MASK
     tst w0, w1
     b.ne .Lwait_err
     mov x0, #1
-    bl sched_sleep
+    movz w1, #SIG_FATAL_MASK
+    movk w1, #0x0002, lsl #16 // bit 17 = SIGCHLD
+    bl .Lsleep_common
     b .Lwait_loop
+.Lwait_unlock_err:
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x22
+    isb
+    b .Lwait_err
 
 .Lwait_reap:
     mov x24, x2
