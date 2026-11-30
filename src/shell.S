@@ -2,8 +2,17 @@
 .equ HISTORY_SLOTS,   16
 .equ HISTORY_STRIDE,  128
 .equ REDIR_BUF_MAX,   4096
+.equ TCB_EXIT_CODE,   72
+.equ TCB_ARENA_BASE,  80
 .equ TCB_IS_USER,     96
+.equ TCB_PARENT,      104
 .equ TCB_SPAWN_FLAGS, 212
+
+.section .data, "aw"
+.balign 8
+.global shell_fg_pid
+shell_fg_pid:
+    .quad -1
 
 .section .bss, "aw", @nobits
 .balign 8
@@ -659,6 +668,10 @@ shell_readline:
 
 // ABI: Takes no arguments and never returns.
 shell_run:
+    mov x0, #-1
+    adrp x1, shell_fg_pid
+    add x1, x1, :lo12:shell_fg_pid
+    stlr x0, [x1]
 .Lprompt:
     puts_label .Lprompt_text
     adrp x0, shell_buf
@@ -706,6 +719,9 @@ shell_run:
     match_command top
     match_command yield
     match_command wait
+    match_command jobs
+    match_command fg
+    match_command kill
     match_command ls
     match_command diskls
     match_command cat
@@ -1115,8 +1131,15 @@ shell_run:
     b.ne .Lexec_not_exec
     cbnz w21, .Lexec_ramfs_bg
     ldp x0, x1, [x0, #8]
+    adrp x2, shell_fg_pid
+    add x2, x2, :lo12:shell_fg_pid
+    stlr xzr, [x2]
     bl user_exec_image
     mov x19, x0
+    mov x2, #-1
+    adrp x3, shell_fg_pid
+    add x3, x3, :lo12:shell_fg_pid
+    stlr x2, [x3]
     bl .Lredir_finish
     b .Lexec_report_fg
 
@@ -1131,9 +1154,20 @@ shell_run:
     b .Lexec_report_bg
 
 .Lexec_disk_path:
+    cbnz w21, .Lexec_disk_call
+    adrp x2, shell_fg_pid
+    add x2, x2, :lo12:shell_fg_pid
+    stlr xzr, [x2]
+.Lexec_disk_call:
     mov w1, w21
     mov w2, #1
     bl user_exec_disk
+    cbnz w21, .Lexec_disk_after
+    mov x2, #-1
+    adrp x3, shell_fg_pid
+    add x3, x3, :lo12:shell_fg_pid
+    stlr x2, [x3]
+.Lexec_disk_after:
     cmn x0, #2
     b.eq .Lexec_not_exec
     cbnz w21, .Lexec_disk_bg_done
@@ -1248,6 +1282,296 @@ shell_run:
     puts_label .Lwait_none_text
     b .Lcmd_done
 
+.Lcmd_jobs:
+    mov x19, #4
+    mov w25, #0
+.Ljobs_loop:
+    mov x0, x19
+    bl sched_get_tcb
+    mov x20, x0
+    mrs x24, daif
+    msr daifset, #2
+    isb
+    adrp x0, sched_lock
+    add x0, x0, :lo12:sched_lock
+    bl spin_lock
+    ldr x21, [x20, #8]
+    ldr x22, [x20, #40]
+    ldr x23, [x20, #TCB_ARENA_BASE]
+    ldr x1, [x20, #TCB_PARENT]
+    ldr w2, [x20, #TCB_SPAWN_FLAGS]
+    ldr x3, [x20, #TCB_EXIT_CODE]
+    stp x1, x3, [sp, #-16]!
+    str w2, [sp, #-16]!
+    adrp x0, sched_lock
+    add x0, x0, :lo12:sched_lock
+    bl spin_unlock
+    ldr w2, [sp], #16
+    ldp x1, x26, [sp], #16
+    msr daif, x24
+    isb
+
+    cbz x21, .Ljobs_next
+    mrs x3, tpidr_el1
+    cmp x1, x3
+    b.ne .Ljobs_next
+    and w2, w2, #3
+    cmp w2, #1
+    b.ne .Ljobs_next
+
+    cbnz w25, .Ljobs_row
+    mov w25, #1
+    puts_label .Ljobs_header
+.Ljobs_row:
+    mov x0, x19
+    bl uart_putdec
+    cmp x21, #2
+    adrp x0, .Ltask_running
+    add x0, x0, :lo12:.Ltask_running
+    adrp x1, .Ltask_ready
+    add x1, x1, :lo12:.Ltask_ready
+    csel x0, x0, x1, eq
+    cmp x21, #3
+    adrp x1, .Ltask_sleeping
+    add x1, x1, :lo12:.Ltask_sleeping
+    csel x0, x1, x0, eq
+    cmp x21, #4
+    adrp x1, .Ltask_zombie
+    add x1, x1, :lo12:.Ltask_zombie
+    csel x0, x1, x0, eq
+    bl uart_puts
+    mov x0, x23
+    bl .Lput_hex32
+    puts_label .Ljobs_gap
+    mov x0, x22
+    bl uart_puts
+    cmp x21, #4
+    b.ne .Ljobs_eol
+    puts_label .Ljobs_exit_pfx
+    mov x0, x26
+    cmp x0, #0
+    b.ge .Ljobs_exit_dec
+    mov w0, #'-'
+    bl uart_putc
+    neg x0, x26
+.Ljobs_exit_dec:
+    bl uart_putdec
+    mov w0, #')'
+    bl uart_putc
+.Ljobs_eol:
+    mov w0, #10
+    bl uart_putc
+.Ljobs_next:
+    add x19, x19, #1
+    cmp x19, #8
+    b.lo .Ljobs_loop
+    cbnz w25, .Lcmd_done
+    puts_label .Ljobs_none_text
+    b .Lcmd_done
+
+.Lcmd_fg:
+    ldrb w0, [x20]
+    cbz w0, .Lfg_find_recent
+    mov x0, x20
+    bl parse_u64
+    cbz x1, .Lfg_usage
+    cmp x0, #4
+    b.lo .Lfg_usage
+    cmp x0, #8
+    b.hs .Lfg_usage
+    mov x19, x0
+    b .Lfg_verify
+
+.Lfg_find_recent:
+    mov x19, #7
+.Lfg_scan:
+    mov x0, x19
+    bl sched_get_tcb
+    mov x20, x0
+    mrs x24, daif
+    msr daifset, #2
+    isb
+    adrp x0, sched_lock
+    add x0, x0, :lo12:sched_lock
+    bl spin_lock
+    ldr x1, [x20, #8]
+    ldr x2, [x20, #TCB_PARENT]
+    ldr w3, [x20, #TCB_SPAWN_FLAGS]
+    adrp x0, sched_lock
+    add x0, x0, :lo12:sched_lock
+    bl spin_unlock
+    msr daif, x24
+    isb
+    cbz x1, .Lfg_scan_next
+    mrs x4, tpidr_el1
+    cmp x2, x4
+    b.ne .Lfg_scan_next
+    and w3, w3, #3
+    cmp w3, #1
+    b.eq .Lfg_attach
+.Lfg_scan_next:
+    sub x19, x19, #1
+    cmp x19, #4
+    b.ge .Lfg_scan
+    b .Lfg_none
+
+.Lfg_verify:
+    mov x0, x19
+    bl sched_get_tcb
+    mov x20, x0
+    mrs x24, daif
+    msr daifset, #2
+    isb
+    adrp x0, sched_lock
+    add x0, x0, :lo12:sched_lock
+    bl spin_lock
+    ldr x1, [x20, #8]
+    ldr x2, [x20, #TCB_PARENT]
+    ldr w3, [x20, #TCB_SPAWN_FLAGS]
+    adrp x0, sched_lock
+    add x0, x0, :lo12:sched_lock
+    bl spin_unlock
+    msr daif, x24
+    isb
+    cbz x1, .Lfg_none
+    mrs x4, tpidr_el1
+    cmp x2, x4
+    b.ne .Lfg_none
+    and w3, w3, #3
+    cmp w3, #1
+    b.ne .Lfg_none
+
+.Lfg_attach:
+    adrp x0, shell_fg_pid
+    add x0, x0, :lo12:shell_fg_pid
+    stlr x19, [x0]
+    sub sp, sp, #16
+    mov x0, x19
+    mov x1, sp
+    mov w2, #0
+    bl sched_wait
+    mov x21, x0
+    ldr x22, [sp], #16
+    mov x2, #-1
+    adrp x3, shell_fg_pid
+    add x3, x3, :lo12:shell_fg_pid
+    stlr x2, [x3]
+    tbnz x21, #63, .Lfg_none
+    mov x19, x21
+    bl .Lprint_reaped_job
+    b .Lcmd_done
+.Lfg_usage:
+    bl .Lredir_abort
+    puts_label .Lfg_usage_text
+    b .Lcmd_done
+.Lfg_none:
+    bl .Lredir_abort
+    puts_label .Lfg_none_text
+    b .Lcmd_done
+
+.Lcmd_kill:
+    ldrb w0, [x20]
+    cbz w0, .Lkill_usage
+    mov x0, x20
+    bl parse_u64
+    cbz x1, .Lkill_usage
+    mov x19, x0
+.Lkill_arg_scan:
+    ldrb w1, [x20]
+    cbz w1, .Lkill_default_sig
+    cmp w1, #' '
+    b.eq .Lkill_sig_tok
+    cmp w1, #9
+    b.eq .Lkill_sig_tok
+    add x20, x20, #1
+    b .Lkill_arg_scan
+.Lkill_sig_tok:
+    mov x0, x20
+    bl skip_spaces
+    mov x20, x0
+    ldrb w1, [x20]
+    cbz w1, .Lkill_default_sig
+    mov x0, x20
+    adrp x1, .Lsig_int_str
+    add x1, x1, :lo12:.Lsig_int_str
+    bl strcmp
+    cbz w0, .Lkill_sig_int
+    mov x0, x20
+    adrp x1, .Lsig_sigint_str
+    add x1, x1, :lo12:.Lsig_sigint_str
+    bl strcmp
+    cbz w0, .Lkill_sig_int
+    mov x0, x20
+    adrp x1, .Lsig_kill_str
+    add x1, x1, :lo12:.Lsig_kill_str
+    bl strcmp
+    cbz w0, .Lkill_sig_kill
+    mov x0, x20
+    adrp x1, .Lsig_sigkill_str
+    add x1, x1, :lo12:.Lsig_sigkill_str
+    bl strcmp
+    cbz w0, .Lkill_sig_kill
+    mov x0, x20
+    adrp x1, .Lsig_pipe_str
+    add x1, x1, :lo12:.Lsig_pipe_str
+    bl strcmp
+    cbz w0, .Lkill_sig_pipe
+    mov x0, x20
+    adrp x1, .Lsig_sigpipe_str
+    add x1, x1, :lo12:.Lsig_sigpipe_str
+    bl strcmp
+    cbz w0, .Lkill_sig_pipe
+    mov x0, x20
+    adrp x1, .Lsig_term_str
+    add x1, x1, :lo12:.Lsig_term_str
+    bl strcmp
+    cbz w0, .Lkill_sig_term
+    mov x0, x20
+    adrp x1, .Lsig_sigterm_str
+    add x1, x1, :lo12:.Lsig_sigterm_str
+    bl strcmp
+    cbz w0, .Lkill_sig_term
+    mov x0, x20
+    bl parse_u64
+    cbz x1, .Lkill_err
+    mov x21, x0
+    b .Lkill_send
+.Lkill_sig_int:
+    mov x21, #2
+    b .Lkill_send
+.Lkill_sig_kill:
+    mov x21, #9
+    b .Lkill_send
+.Lkill_sig_pipe:
+    mov x21, #13
+    b .Lkill_send
+.Lkill_default_sig:
+.Lkill_sig_term:
+    mov x21, #15
+.Lkill_send:
+    cmp x19, #4
+    b.lo .Lkill_err
+    mov x0, x19
+    mov x1, x21
+    bl sched_send_signal
+    tbnz x0, #63, .Lkill_err
+    puts_label .Lkill_ok_pfx
+    mov x0, x21
+    bl uart_putdec
+    puts_label .Lkill_ok_mid
+    mov x0, x19
+    bl uart_putdec
+    puts_label .Lblk_period
+    b .Lcmd_done
+.Lkill_usage:
+    bl .Lredir_abort
+    puts_label .Lkill_usage_text
+    b .Lcmd_done
+.Lkill_err:
+    bl .Lredir_abort
+    puts_label .Lkill_err_text
+    b .Lcmd_done
+
 // ABI: Reaped ID in x19, signed exit status in x22. Clobbers caller-saved registers and NZCV.
 .Lprint_reaped_job:
     stp x29, x30, [sp, #-16]!
@@ -1271,9 +1595,16 @@ shell_run:
 .Lcmd_user:
     ldrb w0, [x20]
     cbnz w0, .Luser_check_fault
+    adrp x2, shell_fg_pid
+    add x2, x2, :lo12:shell_fg_pid
+    stlr xzr, [x2]
     mov x0, #0
     bl user_run_demo
     mov x19, x0
+    mov x2, #-1
+    adrp x3, shell_fg_pid
+    add x3, x3, :lo12:shell_fg_pid
+    stlr x2, [x3]
     puts_label .Luser_exited
     mov x0, x19
     bl uart_putdec
@@ -1752,6 +2083,30 @@ shell_run:
     mov w0, #10
     b uart_putc
 
+// ABI: 32-bit value in w0. Prints "0xXXXXXXXX". Clobbers x0–x3 and NZCV.
+.Lput_hex32:
+    stp x19, x20, [sp, #-32]!
+    str x30, [sp, #16]
+    mov w19, w0
+    mov w20, #8
+    mov w0, #'0'
+    bl uart_putc
+    mov w0, #'x'
+    bl uart_putc
+.Lhex32_next:
+    lsr w0, w19, #28
+    lsl w19, w19, #4
+    add w1, w0, #('A' - 10)
+    add w2, w0, #'0'
+    cmp w0, #10
+    csel w0, w2, w1, lo
+    bl uart_putc
+    subs w20, w20, #1
+    b.ne .Lhex32_next
+    ldr x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+    ret
+
 // ABI: Decimal value in x0. Clobbers x0–x4 and NZCV.
 .Lput_task_number:
     stp x19, x30, [sp, #-16]!
@@ -1791,6 +2146,9 @@ shell_run:
 .Lname_top:       .asciz "top"
 .Lname_yield:     .asciz "yield"
 .Lname_wait:      .asciz "wait"
+.Lname_jobs:      .asciz "jobs"
+.Lname_fg:        .asciz "fg"
+.Lname_kill:      .asciz "kill"
 .Lname_ls:        .asciz "ls"
 .Lname_diskls:    .asciz "diskls"
 .Lname_cat:       .asciz "cat"
@@ -1809,9 +2167,9 @@ shell_run:
 .Lname_brk:       .asciz "brk"
 .Lname_reboot:    .asciz "reboot"
 .Lname_halt:      .asciz "halt"
-.Lhelp_text:      .asciz "Commands: help, version, info, cpuinfo, mmu, ticks, uptime, tasks, top, yield, wait [id], ls [/disk], diskls, cat <file>, write /disk/<file> <text>, rm /disk/<file>, mkfs, exec <file> [&], user [fault], blkinfo, blkread <sec>, blkwrite <sec> <text>, peek <hex_addr>, brk, reboot, halt (supports < and > redirection)\n"
-.Lversion_text:   .asciz "Talos v1.1.1 (aarch64-virt) - Pure AArch64 Assembly Microkernel\nABI: v1.1 (18 syscalls, EL1 MMU 4KiB/39-bit, GICv2, 4-core SMP, VirtIO-Blk, TalosDiskFS, ELF64)\n"
-.Linfo_el:        .asciz "Talos v1.1.1 (aarch64-virt)\nCurrentEL: "
+.Lhelp_text:      .asciz "Commands: help, version, info, cpuinfo, mmu, ticks, uptime, tasks, top, yield, wait [id], jobs, fg [id], kill <pid> [sig], ls [/disk], diskls, cat <file>, write /disk/<file> <text>, rm /disk/<file>, mkfs, exec <file> [&], user [fault], blkinfo, blkread <sec>, blkwrite <sec> <text>, peek <hex_addr>, brk, reboot, halt (supports < and > redirection)\n"
+.Lversion_text:   .asciz "Talos v1.2.0 (aarch64-virt) - Pure AArch64 Assembly Microkernel\nABI: v1.2 (21 syscalls, EL1 MMU 4KiB/39-bit, GICv2, 4-core SMP, VirtIO-Blk, TalosDiskFS, ELF64, Pipes, Signals)\n"
+.Linfo_el:        .asciz "Talos v1.2.0 (aarch64-virt)\nCurrentEL: "
 .Lmpidr:          .asciz "\nMPIDR_EL1: "
 .Lvbar:           .asciz "\nVBAR_EL1 : "
 .Lcntfrq:         .asciz "\nCNTFRQ   : "
@@ -1870,6 +2228,24 @@ shell_run:
 .Lwait_none_text:      .asciz "wait: no background tasks\n"
 .Lwait_job_prefix:     .asciz "Task "
 .Lwait_job_mid:        .asciz " exited with code: "
+.Ljobs_header:         .asciz "PID  STATE     ARENA       NAME\n"
+.Ljobs_gap:            .asciz "  "
+.Ljobs_exit_pfx:       .asciz " (exit "
+.Ljobs_none_text:      .asciz "jobs: no background jobs\n"
+.Lfg_usage_text:       .asciz "Usage: fg [id]\n"
+.Lfg_none_text:        .asciz "fg: no background job\n"
+.Lkill_usage_text:     .asciz "Usage: kill <pid> [sig]\n"
+.Lkill_err_text:       .asciz "kill: invalid pid or signal\n"
+.Lkill_ok_pfx:         .asciz "Sent signal "
+.Lkill_ok_mid:         .asciz " to task "
+.Lsig_int_str:         .asciz "INT"
+.Lsig_sigint_str:      .asciz "SIGINT"
+.Lsig_kill_str:        .asciz "KILL"
+.Lsig_sigkill_str:     .asciz "SIGKILL"
+.Lsig_pipe_str:        .asciz "PIPE"
+.Lsig_sigpipe_str:     .asciz "SIGPIPE"
+.Lsig_term_str:        .asciz "TERM"
+.Lsig_sigterm_str:     .asciz "SIGTERM"
 .Luser_exited:    .asciz "EL0t user process exited with code: "
 .Luser_fault_start: .asciz "Launching EL0t fault probe (reading kernel 0x40080000)...\n"
 .Luser_fault_done:  .asciz "EL0t fault isolated; returned to shell.\n"
@@ -1901,7 +2277,7 @@ shell_run:
 .Lredir_read_err:   .asciz "redir: input read failed\n"
 .Lredir_write_err:  .asciz "redir: output write failed\n"
 .Ltop_clear:        .asciz "\x1b[2J\x1b[H"
-.Ltop_hdr_prefix:   .asciz "Talos v1.1.1 top - uptime "
+.Ltop_hdr_prefix:   .asciz "Talos v1.2.0 top - uptime "
 .Ltop_hdr_mid:      .asciz "s - online CPUs "
 .Ltop_hdr_suffix:   .asciz "/4 (press 'q' to quit)\n"
 .Ltop_cpu_hdr:      .asciz "CPU  MPIDR               STATE    IRQ_TICKS  TICKS/S    SGI_IPI\n"
