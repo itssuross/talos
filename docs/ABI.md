@@ -1,6 +1,6 @@
-# Talos v1.1.1 Kernel & Userspace ABI
+# Talos v1.2.0 Kernel & Userspace ABI
 
-This document defines the **Talos v1.1.1** hardware interface, virtual memory map, `EL0t` syscall ABI, executable loader rules, `TalosFS` RAMFS layout, and `TalosDiskFS` persistent on-disk format. All **v1.0** syscalls (`0`–`11`), register conventions, and `TalosFS` structures remain 100% backward-compatible.
+This document defines the **Talos v1.2.0** hardware interface, virtual memory map, `EL0t` syscall ABI, kernel ring-buffer pipe & signal semantics, executable loader rules, `TalosFS` RAMFS layout, and `TalosDiskFS` persistent on-disk format. All **v1.0** (`0`–`11`) and **v1.1** (`12`–`17`) syscalls, register conventions, and filesystem structures remain 100% backward-compatible.
 
 ## 1. Target Hardware & Physical Memory Map
 
@@ -43,10 +43,10 @@ The 2 MiB `EL0t` user block is tracked via a 4-bit scheduler slot bitmap (`4 × 
 
 - When no background `EL0t` slots are active, foreground `exec` reserves all 4 slots (`0x0f`), zeroes the entire 2 MiB arena (`0x4020_0000`–`0x403F_FFFF`), sets `[arena_base, arena_end) = [0x4020_0000, 0x4040_0000)` with `SP_EL0 = 0x403FF000`, and trims its `arena_bitmap` mask after loading based on the image's highest loaded VA (`max_end`): Slot `1` (`0x4028_0000`–`0x402F_FFFF`) is released for `SYS_SPAWN` only if `max_end <= 0x4028_0000`, and Slot `2` (`0x4030_0000`–`0x4037_FFFF`) is released only if `max_end <= 0x4030_0000`. Slots intersected by live parent `PT_LOAD`/`.bss` segments remain owned for the lifetime of the foreground process.
 - When concurrent `EL0t` tasks are active, each task receives a dedicated 512 KiB slot zeroed and cache-synchronized before load, and all syscalls validate pointers strictly against `[tcb->arena_base, tcb->arena_end)`.
-- On entry via `eret`, `SPSR_EL1 = 0` (`EL0t`, DAIF unmasked), `x0`–`x30 = 0`, and all 4 private per-TCB file descriptor slots (`0..3`) are reset to closed.
+- On entry via `eret`, `SPSR_EL1 = 0` (`EL0t`, DAIF unmasked), `x0`–`x30 = 0`, and non-pipe per-TCB file descriptor slots (`0..3`) are reset to closed while inherited `FD_PIPE_RD`/`FD_PIPE_WR` slots from `SYS_SPAWN` are preserved.
 - Preemptive IRQs (`.Lirq_common`) save and restore `SP_EL0` per trap frame so multiple `EL0t` tasks can execute and migrate across all 4 Cortex-A72 cores without stack cross-talk.
 
-## 2. `SVC #0` Syscall ABI (`v1.0` Frozen `0`–`11` + `v1.1` Additive `12`–`17`)
+## 2. `SVC #0` Syscall ABI (`v1.0` Frozen `0`–`11` + `v1.1` `12`–`17` + `v1.2` `18`–`20`)
 
 User programs invoke kernel services using `svc #0`:
 
@@ -54,32 +54,47 @@ User programs invoke kernel services using `svc #0`:
 - **Arguments:** `x0`–`x5`
 - **Return value:** `x0` (`-1` / `0xFFFF_FFFF_FFFF_FFFF` on error or unknown syscall number)
 - **Register preservation:** `x1`–`x30` and `SP_EL0` are preserved across `svc #0`; `x0` is overwritten with the syscall return value.
-- **Per-process state:** Each TCB owns a private 4-entry `fd_table` (`0..3`), `user_return_sp`, `user_exit_code`, and `[arena_base, arena_end)` bounds.
+- **Per-process state:** Each 256-byte TCB owns a private 4-entry `fd_table` (`0..3`, supporting `FD_RAMFS = 1`, `FD_DISK_RO = 2`, `FD_DISK_RW = 3`, `FD_PIPE_RD = 4`, `FD_PIPE_WR = 5`), `sig_pending` / `sig_mask` (`+216..+223`), `user_return_sp`, `user_exit_code`, and `[arena_base, arena_end)` bounds.
 - **Unified path namespace:** Paths prefixed with `/disk/<name>` (`1..31` printable non-`/` ASCII characters) route to `TalosDiskFS` on VirtIO-Blk; unprefixed paths resolve in embedded `TalosFS` (`.rodata`).
 - **Fault isolation:** Non-`SVC` synchronous exceptions from `EL0` are trapped by `EL1`, logged (`ESR_EL1`, `ELR_EL1`, `FAR_EL1`) directly to PL011 UART0 (bypassing any active shell `io_putc_hook` redirection, just like `EL1` panic dumps), and unwound cleanly on the faulting task's TCB with exit code `-1`.
 
 | `x8` | Name | Signature | Behavior & Bounds |
 | --- | --- | --- | --- |
-| `0` | `SYS_EXIT` | `(code)` -> `!` | Never returns; closes all open FDs on the calling TCB, releases its arena slot(s), detaches/reaps unawaited `EL0`-spawned children, and returns `code` to the kernel caller. |
+| `0` | `SYS_EXIT` | `(code)` -> `!` | Never returns; closes all open FDs (including pipe ends) on the calling TCB, releases its arena slot(s), detaches/reaps unawaited `EL0`-spawned children, and returns `code` to the kernel caller. |
 | `1` | `SYS_WRITE` | `(buf, len)` -> `n \| -1` | Validates `buf` strictly within `[arena_base, arena_end - 1]` (even when `len == 0`, rejecting `arena_end`), `len <= 256`, and `[buf, buf + len)` within `[arena_base, arena_end)` without wrap-around; writes atomically to UART0; returns `len` or `-1`. |
 | `2` | `SYS_GETTICKS` | `()` -> `ticks` | Returns Core 0 monotonic `100 Hz` timer tick count. |
 | `3` | `SYS_YIELD` | `()` -> `0` | Cooperatively yields the CPU to the scheduler; returns `0`. |
 | `4` | `SYS_OPEN` | `(path_ptr)` -> `fd \| -1` | Validates a NUL-terminated path of at most 64 bytes inside `[arena_base, arena_end)`, resolves `/disk/<name>` in `TalosDiskFS` (read-only FD) or `<name>` in `TalosFS`, allocates the lowest free per-TCB FD slot `0..3`, and returns `fd` or `-1` (`EMFILE` when all 4 slots are open). |
-| `5` | `SYS_READ` | `(fd, buf, count)` -> `n \| -1` | Validates open `fd` in `0..3` (`TalosFS` or `TalosDiskFS`, including per-slot generation match), `buf` strictly within `[arena_base, arena_end - 1]` (even when `count == 0`), `count <= 4096`, and `[buf, buf + count)` within `[arena_base, arena_end)`; reads up to `min(count, remaining)` bytes, advances offset, and returns bytes read (`0` at EOF) or `-1`. |
-| `6` | `SYS_CLOSE` | `(fd)` -> `0 \| -1` | Validates open `fd` in `0..3` on the calling TCB, marks the slot free, and returns `0` or `-1`. |
+| `5` | `SYS_READ` | `(fd, buf, count)` -> `n \| -1` | Validates open `fd` in `0..3` (`TalosFS`, `TalosDiskFS` with generation match, or `FD_PIPE_RD`), `buf` strictly within `[arena_base, arena_end - 1]` (even when `count == 0`), `count <= 4096`, and `[buf, buf + count)` within `[arena_base, arena_end)`; rejects `FD_PIPE_WR`; on `FD_PIPE_RD` blocks until bytes arrive or all writers close (`0` EOF); returns bytes read or `-1`. |
+| `6` | `SYS_CLOSE` | `(fd)` -> `0 \| -1` | Validates open `fd` in `0..3` on the calling TCB, decrements kernel pipe refcount if `FD_PIPE_RD`/`FD_PIPE_WR` (freeing the pipe when `readers == 0 && writers == 0`), marks the slot free, and returns `0` or `-1`. |
 | `7` | `SYS_CPU_ID` | `()` -> `cpu` | Returns executing Cortex-A72 core ID (`MPIDR_EL1 & 0xFF`, `0..3`). |
-| `8` | `SYS_SLEEP` | `(ticks)` -> `0` | Sleeps calling task for `ticks` Core 0 timer ticks (`0` yields immediately; durations above `INT64_MAX` are clamped to `INT64_MAX`); returns `0`. |
+| `8` | `SYS_SLEEP` | `(ticks)` -> `0` | Sleeps calling task for `ticks` Core 0 timer ticks (`0` yields immediately; durations above `INT64_MAX` are clamped to `INT64_MAX`; wakes promptly on pending fatal signals); returns `0`. |
 | `9` | `SYS_BLK_READ` | `(sector, buf)` -> `0 \| -1` | Validates `buf` in `[arena_base, arena_end - 512]` and `sector < capacity`; reads a 512-byte VirtIO-Blk sector into `buf`; returns `0` or `-1`. |
 | `10` | `SYS_BLK_WRITE` | `(sector, buf)` -> `0 \| -1` | Validates `buf` in `[arena_base, arena_end - 512]`, writable media, and `sector < capacity`; writes a 512-byte VirtIO-Blk sector from `buf`; returns `0` or `-1`. |
-| `11` | `SYS_GETC` | `()` -> `byte` | Blocks with local IRQs enabled until 1 byte arrives from PL011 UART0 (or redirected shell `<` input); returns `0..255`. |
+| `11` | `SYS_GETC` | `()` -> `byte` | Blocks with local IRQs enabled until 1 byte arrives from PL011 UART0 (or redirected shell `<` input; wakes cleanly on pending fatal signals); returns `0..255`. |
 | `12` | `SYS_CREATE` | `(path_ptr, flags)` -> `fd \| -1` | **(v1.1)** Validates `/disk/<name>` inside `[arena_base, arena_end)` and RW formatted `TalosDiskFS`; creates or truncates `<name>` (`flags != 0` sets `EXEC`), advances the slot's generation counter (invalidating pre-existing FDs to the truncated entry), allocates lowest free per-TCB FD `0..3` as writable, and returns `fd` or `-1`. |
-| `13` | `SYS_FD_WRITE` | `(fd, buf, count)` -> `n \| -1` | **(v1.1)** Validates writable `TalosDiskFS` `fd` in `0..3` (opened via `SYS_CREATE`, with matching slot generation), `buf` in `[arena_base, arena_end - 1]` (even when `count == 0`), `count <= 4096`, and `[buf, buf + count)` within `[arena_base, arena_end)`; writes/extends contiguous disk extent, advances offset, and returns bytes written or `-1`. |
+| `13` | `SYS_FD_WRITE` | `(fd, buf, count)` -> `n \| -1` | **(v1.1 / v1.2)** Validates writable `FD_DISK_RW` (matching slot generation) or `FD_PIPE_WR` `fd` in `0..3`, `buf` in `[arena_base, arena_end - 1]` (even when `count == 0`), `count <= 4096`, and `[buf, buf + count)` within `[arena_base, arena_end)`; on `FD_PIPE_WR` returns `-1` (`EPIPE`) when `readers == 0` or sleeps while full (`512` bytes); returns bytes written or `-1`. |
 | `14` | `SYS_UNLINK` | `(path_ptr)` -> `0 \| -1` | **(v1.1)** Validates `/disk/<name>` inside `[arena_base, arena_end)`, frees the `TalosDiskFS` directory entry and extent bitmap bits, advances the slot's generation counter so any stale open FDs permanently return `-1` even if the slot is reused, and returns `0` or `-1`. |
 | `15` | `SYS_GETPID` | `()` -> `pid` | **(v1.1)** Returns the calling process's scheduler TCB ID (`0..7`). |
-| `16` | `SYS_SPAWN` | `(path_ptr)` -> `pid \| -1` | **(v1.1)** Validates executable path (`TalosFS` or `/disk/<name>` with `EXEC` flag) inside `[arena_base, arena_end)`, allocates a background 512 KiB arena slot and dynamic TCB (`4..7`, `ANY` CPU affinity), loads the ELF64 or flat `.bin` image, wakes secondary cores via `SGI 0`, and returns child `pid` (`4..7`) or `-1`. |
-| `17` | `SYS_WAIT` | `(pid, status_ptr)` -> `pid \| -1` | **(v1.1)** Validates `pid` (`-1` for any child of calling TCB, or `4..7`) and optional 8-byte-aligned `status_ptr` (`0` or within `[arena_base, arena_end - 8]`); blocks until matching child exits, stores 64-bit exit code to `*status_ptr` when non-zero, reaps the `ZOMBIE` TCB, and returns reaped `pid` or `-1`. |
+| `16` | `SYS_SPAWN` | `(path_ptr)` -> `pid \| -1` | **(v1.1 / v1.2)** Validates executable path (`TalosFS` or `/disk/<name>` with `EXEC` flag) inside `[arena_base, arena_end)`, allocates a background 512 KiB arena slot and dynamic TCB (`4..7`, `ANY` CPU affinity), inherits parent's open `FD_PIPE_RD`/`FD_PIPE_WR` descriptors (incrementing pipe refcounts), loads the ELF64 or flat `.bin` image, wakes secondary cores via `SGI 0`, and returns child `pid` (`4..7`) or `-1`. |
+| `17` | `SYS_WAIT` | `(pid, status_ptr)` -> `pid \| -1` | **(v1.1)** Validates `pid` (`-1` for any child of calling TCB, or `4..7`) and optional 8-byte-aligned `status_ptr` (`0` or within `[arena_base, arena_end - 8]`); blocks until matching child exits (woken promptly by `SIGCHLD`), stores 64-bit exit code to `*status_ptr` when non-zero, reaps the `ZOMBIE` TCB, and returns reaped `pid` or `-1`. |
+| `18` | `SYS_PIPE` | `(fds_ptr)` -> `0 \| -1` | **(v1.2)** Validates `fds_ptr` is 8-byte aligned and `[fds_ptr, fds_ptr + 16)` lies within `[arena_base, arena_end)`. Requires at least 2 free per-TCB FD slots and 1 free kernel pipe (`PIPE_MAX = 4`, `512`-byte ring buffer); allocates lowest free `read_fd` (`FD_PIPE_RD`) and `write_fd` (`FD_PIPE_WR`), stores two `uint64_t` FDs at `[fds_ptr + 0]` and `[fds_ptr + 8]`, and returns `0` or `-1` without leaking resources. |
+| `19` | `SYS_DUP2` | `(oldfd, newfd)` -> `newfd \| -1` | **(v1.2)** Validates open `oldfd` in `0..3` and `newfd` in `0..3`. If `oldfd == newfd`, returns `newfd` (no-op). Otherwise increments `oldfd` pipe refcount (if pipe), closes active `newfd` (if open), copies the 24-byte `fd_table` entry from `oldfd` to `newfd`, and returns `newfd` or `-1`. |
+| `20` | `SYS_KILL` | `(pid, sig)` -> `0 \| -1` | **(v1.2)** Sends software signal `sig` (`0` = liveness probe, `SIGINT = 2`, `SIGKILL = 9`, `SIGPIPE = 13`, `SIGTERM = 15`, `SIGCHLD = 17`) to active `EL0t` task `pid`. Rejects kernel tasks (`0..3`, except `SYS_KILL(own_pid, 0)` liveness probe), kernel workers (`worker-a`/`worker-b`), free/zombie slots, and invalid signal numbers with `-1`. |
 
-Any `x8` outside `0..17` returns `-1` (`0xFFFF_FFFF_FFFF_FFFF`).
+Any `x8` outside `0..20` returns `-1` (`0xFFFF_FFFF_FFFF_FFFF`).
+
+### Software Signal Contract (`v1.2`)
+
+| Signal | Number | Default Action | Exit Status (`SYS_WAIT` / Shell) |
+| --- | --- | --- | --- |
+| `SIGINT` | `2` | Terminate (also delivered by `Ctrl+C` to foreground `EL0t` job) | `130` (`128 + 2`) |
+| `SIGKILL` | `9` | Terminate (unmaskable) | `137` (`128 + 9`) |
+| `SIGPIPE` | `13` | Terminate (when explicitly signaled; `SYS_FD_WRITE` on a closed-reader pipe returns `-1` `EPIPE`) | `141` (`128 + 13`) |
+| `SIGTERM` | `15` | Terminate (default signal for shell `kill <pid>`) | `143` (`128 + 15`) |
+| `SIGCHLD` | `17` | Ignored; posted to `TCB_PARENT` on child exit to wake sleeping `SYS_WAIT` callers | N/A |
+
+- Pending fatal signals are checked and delivered safely at `EL0t` return boundaries (`.Lel0_sync`, `.Lirq_common` when `SPSR_EL1[4:0] == 0`, and `user_exec` pre-`eret`), unwinding through `user_exit_to_kernel(128 + sig)` so open pipe FDs, arena slots, and child links are cleanly reclaimed with zero kernel lock corruption.
 
 ## 3. Executable Formats
 
