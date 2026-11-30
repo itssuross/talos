@@ -14,6 +14,13 @@
 .equ SYS_GETPID,    15
 .equ SYS_SPAWN,     16
 .equ SYS_WAIT,      17
+.equ SYS_PIPE,      18
+.equ SYS_DUP2,      19
+.equ SYS_KILL,      20
+.equ SIGINT,        2
+.equ SIGKILL,       9
+.equ SIGPIPE,       13
+.equ SIGTERM,       15
 
 .section .text.entry, "ax"
 .global _start
@@ -733,6 +740,611 @@ _start:
     cmn x2, #1
     b.ne .Lfail
 
+    mov x20, #28
+    mov x8, #21
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    movz x0, #0x4008, lsl #16
+    mov x8, #SYS_PIPE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    movz x0, #0xfff8
+    movk x0, #0x403f, lsl #16
+    mov x8, #SYS_PIPE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    movz x0, #0x4040, lsl #16
+    mov x8, #SYS_PIPE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    add x0, sp, #1
+    mov x8, #SYS_PIPE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x19, #0
+.Lpipe_emfile_open:
+    adr x0, .Lmotd
+    mov x8, #SYS_OPEN
+    svc #0
+    cmp x0, x19
+    b.ne .Lfail
+    add x19, x19, #1
+    cmp x19, #3
+    b.lo .Lpipe_emfile_open
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x19, #0
+.Lpipe_emfile_close:
+    mov x0, x19
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    add x19, x19, #1
+    cmp x19, #3
+    b.lo .Lpipe_emfile_close
+    mov x21, #20
+.Lpipe_leak_loop:
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    ldp x22, x23, [sp]
+    mov x0, x22
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x23
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    subs x21, x21, #1
+    b.ne .Lpipe_leak_loop
+
+    mov x20, #29
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    ldp x21, x22, [sp]
+    mov x0, x22
+    add x1, sp, #256
+    mov x2, #4
+    mov x8, #SYS_READ
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x21
+    add x1, sp, #256
+    mov x2, #4
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x23, #0
+.Lpipe_wrap_chunk:
+    mov x24, #0
+.Lpipe_fill_tx:
+    add w2, w24, w23, lsl #5
+    add w2, w2, #0x41
+    strb w2, [sp, x24]
+    add x24, x24, #1
+    cmp x24, #256
+    b.lo .Lpipe_fill_tx
+    mov x0, x22
+    mov x1, sp
+    mov x2, #256
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #256
+    b.ne .Lfail
+    mov x0, x21
+    add x1, sp, #256
+    mov x2, #256
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #256
+    b.ne .Lfail
+    mov x24, #0
+.Lpipe_cmp_rx:
+    ldrb w2, [sp, x24]
+    add x3, sp, #256
+    ldrb w4, [x3, x24]
+    cmp w2, w4
+    b.ne .Lfail
+    add x24, x24, #1
+    cmp x24, #256
+    b.lo .Lpipe_cmp_rx
+    add x23, x23, #1
+    cmp x23, #3
+    b.lo .Lpipe_wrap_chunk
+    mov x0, x22
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    add x1, sp, #256
+    mov x2, #16
+    mov x8, #SYS_READ
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    ldp x21, x22, [sp]
+    mov x0, x21
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x22
+    add x1, sp, #256
+    mov x2, #8
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x22
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x20, #30
+    mov x0, #4
+    mov x1, #0
+    mov x8, #SYS_DUP2
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #-1
+    mov x1, #0
+    mov x8, #SYS_DUP2
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    mov x1, #4
+    mov x8, #SYS_DUP2
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    mov x1, #-1
+    mov x8, #SYS_DUP2
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #0
+    mov x1, #1
+    mov x8, #SYS_DUP2
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #1
+    mov x1, #1
+    mov x8, #SYS_DUP2
+    svc #0
+    cmp x0, #1
+    b.ne .Lfail
+    mov x0, #1
+    mov x1, #2
+    mov x8, #SYS_DUP2
+    svc #0
+    cmp x0, #2
+    b.ne .Lfail
+    adr x0, .Lmotd
+    mov x8, #SYS_OPEN
+    svc #0
+    cmp x0, #3
+    b.ne .Lfail
+    mov x0, #1
+    mov x1, #3
+    mov x8, #SYS_DUP2
+    svc #0
+    cmp x0, #3
+    b.ne .Lfail
+    mov x0, #1
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #3
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #2
+    adr x1, .Ldup2_msg
+    mov x2, #8
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #8
+    b.ne .Lfail
+    str xzr, [sp, #64]
+    mov x0, #0
+    add x1, sp, #64
+    mov x2, #16
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #8
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    adr x3, .Ldup2_msg
+    ldr x4, [x3]
+    cmp x2, x4
+    b.ne .Lfail
+    mov x0, #2
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    add x1, sp, #64
+    mov x2, #16
+    mov x8, #SYS_READ
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #1
+    mov x1, #2
+    mov x8, #SYS_DUP2
+    svc #0
+    cmp x0, #2
+    b.ne .Lfail
+    mov x0, #1
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_pwrite
+    mov x1, #1
+    mov x8, #SYS_CREATE
+    svc #0
+    cmp x0, #1
+    b.ne .Lfail
+    mov x0, #1
+    adr x1, .Lpwrite_img
+    mov x2, #(.Lpwrite_end - .Lpwrite_img)
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #(.Lpwrite_end - .Lpwrite_img)
+    b.ne .Lfail
+    mov x0, #1
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_pwrite
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    mov x0, #2
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    str xzr, [sp, #64]
+    mov x0, #0
+    add x1, sp, #64
+    mov x2, #16
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #8
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    adr x3, .Lpwrite_expected
+    ldr x4, [x3]
+    cmp x2, x4
+    b.ne .Lfail
+    mov x0, #0
+    add x1, sp, #80
+    mov x2, #16
+    mov x8, #SYS_READ
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    add x1, sp, #96
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    ldr x2, [sp, #96]
+    cbnz x2, .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_pwrite
+    mov x8, #SYS_UNLINK
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x20, #31
+    mov x8, #SYS_GETPID
+    svc #0
+    mov x21, x0
+    mov x1, #0
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    mov x1, #SIGTERM
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x22, #1
+.Lkill_kern_loop:
+    mov x0, x22
+    mov x1, #SIGTERM
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    add x22, x22, #1
+    cmp x22, #6
+    b.lo .Lkill_kern_loop
+    mov x0, #8
+    mov x1, #SIGTERM
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, #-1
+    mov x1, #SIGTERM
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x21
+    mov x1, #1
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x21
+    mov x1, #64
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x21
+    mov x1, #-1
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+
+    mov x20, #32
+    adr x0, .Lspinner
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    mov x1, #0
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    mov x1, #1
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x21
+    mov x1, #SIGTERM
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    add x1, sp, #64
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    cmp x2, #143
+    b.ne .Lfail
+    mov x0, x21
+    mov x1, #0
+    mov x8, #SYS_KILL
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+
+    adr x0, .Ldisk_spin
+    mov x1, #1
+    mov x8, #SYS_CREATE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, #0
+    adr x1, .Lspin_img
+    mov x2, #(.Lspin_end - .Lspin_img)
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #(.Lspin_end - .Lspin_img)
+    b.ne .Lfail
+    mov x0, #0
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_spin
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    mov x0, #1
+    mov x8, #SYS_SLEEP
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    mov x1, #SIGKILL
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    add x1, sp, #64
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    cmp x2, #137
+    b.ne .Lfail
+    adr x0, .Ldisk_spin
+    mov x8, #SYS_UNLINK
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x22, #4
+.Lkill_cycle_loop:
+    adr x0, .Lspinner
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    mov x1, #SIGKILL
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    add x1, sp, #64
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    cmp x2, #137
+    b.ne .Lfail
+    subs x22, x22, #1
+    b.ne .Lkill_cycle_loop
+
+    mov x20, #33
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    ldp x21, x22, [sp]
+    adr x0, .Lspinner
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x23, x0
+    mov x0, x22
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x23
+    mov x1, #SIGKILL
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x23
+    add x1, sp, #64
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x23
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    cmp x2, #137
+    b.ne .Lfail
+    mov x0, x21
+    add x1, sp, #80
+    mov x2, #16
+    mov x8, #SYS_READ
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    ldp x21, x22, [sp]
+    adr x0, .Lspinner
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x23, x0
+    mov x0, x21
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x23
+    mov x1, #SIGKILL
+    mov x8, #SYS_KILL
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x23
+    add x1, sp, #64
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x23
+    b.ne .Lfail
+    ldr x2, [sp, #64]
+    cmp x2, #137
+    b.ne .Lfail
+    mov x0, x22
+    add x1, sp, #80
+    mov x2, #4
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x22
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x23, #5
+.Lpipe_reclaim_loop:
+    mov x0, sp
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    add x0, sp, #16
+    mov x8, #SYS_PIPE
+    svc #0
+    cbnz x0, .Lfail
+    mov x19, #0
+.Lpipe_reclaim_close:
+    mov x0, x19
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    add x19, x19, #1
+    cmp x19, #4
+    b.lo .Lpipe_reclaim_close
+    subs x23, x23, #1
+    b.ne .Lpipe_reclaim_loop
+
     adr x0, .Lpass_msg
     mov x1, #(.Lpass_end - .Lpass_msg)
     mov x8, #SYS_WRITE
@@ -823,6 +1435,25 @@ _start:
 .balign 8
 .Lbigbss_end:
 
+.balign 4
+.Lpwrite_img:
+    mov x0, #2
+    adr x1, .Lpwrite_data
+    mov x2, #8
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+.Lpwrite_data:
+    .ascii "PIPE-IPC"
+.Lpwrite_end:
+
+.balign 4
+.Lspin_img:
+    b .
+.Lspin_end:
+
 .section .bss, "aw", @nobits
 .balign 8
 selftest_bss_guard:
@@ -877,8 +1508,20 @@ selftest_bss_guard:
     .asciz "/disk/u_b.txt"
 .Ldisk_bigbss:
     .asciz "/disk/bigbss.elf"
+.Ldisk_pwrite:
+    .asciz "/disk/pwrite.bin"
+.Ldisk_spin:
+    .asciz "/disk/spin.bin"
+.Lspinner:
+    .asciz "spinner.bin"
+.balign 8
+.Ldup2_msg:
+    .ascii "DUP2-OK!"
+.balign 8
+.Lpwrite_expected:
+    .ascii "PIPE-IPC"
 .Lpass_msg:
-    .ascii "selftest.elf: 27/27 adversarial ABI checks passed!\n"
+    .ascii "selftest.elf: 33/33 adversarial ABI checks passed!\n"
 .Lpass_end:
 .Lfail_msg:
     .ascii "selftest.elf: FAILED check\n"
