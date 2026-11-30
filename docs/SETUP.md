@@ -265,14 +265,14 @@ gmake run
 
 ## 4. Interactive Shell Walkthrough
 
-Talos boots into a PL011 UART0 shell (`talos> `) on Core `0`. The line editor accepts up to **543 characters** (544-byte buffer including NUL terminator), supports `Backspace`/`Delete` to erase, **ANSI `Up` (`\x1b[A`) / `Down` (`\x1b[B`) arrow keys** to browse the 16-command history ring buffer, **`<` and `>` I/O redirection** across `TalosFS`, `TalosDiskFS` (`/disk/<file>`), and raw VirtIO-Blk sectors (`sector:<N>`), `Enter` to execute, and `Ctrl+C` to cancel the current line.
+Talos boots into a PL011 UART0 shell (`talos> `) on Core `0`. The line editor accepts up to **543 characters** (544-byte buffer including NUL terminator), supports `Backspace`/`Delete` to erase, **ANSI `Up` (`\x1b[A`) / `Down` (`\x1b[B`) arrow keys** to browse the 16-command history ring buffer, **`<` and `>` I/O redirection** across `TalosFS`, `TalosDiskFS` (`/disk/<file>`), and raw VirtIO-Blk sectors (`sector:<N>`), `Enter` to execute, and `Ctrl+C` to cancel the current line at the prompt or send `SIGINT` (`130`) to an active foreground `EL0t` process.
 
-### Built-In Command Reference (26 Commands)
+### Built-In Command Reference (29 Commands)
 
 | Command | Description |
 | --- | --- |
-| `help` | Lists all 26 built-in shell commands and redirection support. |
-| `version` | Prints the `Talos v1.1.0 (aarch64-virt)` release banner and ABI v1.1 subsystem summary. |
+| `help` | Lists all 29 built-in shell commands and redirection support. |
+| `version` | Prints the `Talos v1.2.0 (aarch64-virt)` release banner and ABI v1.2 subsystem summary. |
 | `info` | Displays `CurrentEL`, `MPIDR_EL1`, `VBAR_EL1`, `CNTFRQ_EL0` (Hz), and `DAIF` interrupt masks. |
 | `cpuinfo` | Displays online CPU count (`4 / 4`) and per-core `MPIDR`, online state, timer `IRQ_TICKS`, and `SGI_IPI` count. |
 | `mmu` | Prints `SCTLR_EL1`, `TTBR0_EL1`, `TCR_EL1`, `MAIR_EL1`, and the stage-1 MMU state. |
@@ -282,6 +282,9 @@ Talos boots into a PL011 UART0 shell (`talos> `) on Core `0`. The line editor ac
 | `top` | Live 0.5 s (`50`-tick) monitor showing per-core ticks/sec, active `EL0t` arena slots, `TalosDiskFS` usage, and `EL1h`/`EL0t` task activity; exit cleanly with `q` or `Ctrl+C`. |
 | `yield` | Voluntarily yields Core `0` to the scheduler (`sched_yield`) and reports when the shell resumes. |
 | `wait [id]` | Waits for background `EL0t` task `<id>` (or all active background shell jobs) to finish, reaps `ZOMBIE` TCBs, and prints exit codes. |
+| `jobs` | Lists active and zombie shell-owned background `EL0t` jobs (`PID`, `STATE`, `ARENA`, `NAME`, and exit status for zombies). |
+| `fg [id]` | Attaches background `EL0t` job `<id>` (or the most recent shell job) to the foreground and waits for completion or `Ctrl+C` (`SIGINT` -> exit `130`). |
+| `kill <pid> [sig]` | Sends a software signal (`SIGTERM = 15` default, or `2`/`9`/`13`/`15` or `INT`/`KILL`/`PIPE`/`TERM`) to a dynamic `EL0t` task (`4..7`), rejecting kernel tasks and workers cleanly. |
 | `ls [/disk]` | Lists files in embedded `TalosFS` (no args) or persistent `TalosDiskFS` (`ls /disk`). |
 | `diskls` | Shorthand alias for `ls /disk` (`diskfs: not formatted` when Sector `0` lacks `TFS1` magic). |
 | `cat <file>` | Prints the raw contents of `<file>` from `TalosFS` or `/disk/<file>` on `TalosDiskFS`. |
@@ -333,14 +336,33 @@ talos> wait
 Task 6 exited with code: 0
 Task 7 exited with code: 0
 
-# Run the full 24-check adversarial ABI & concurrency self-test (with formatted DiskFS)
+# Job control: inspect background jobs, signal with kill, attach with fg, and interrupt with Ctrl+C
+talos> exec spinner.bin &
+Spawned background task: 6
+talos> jobs
+PID  STATE     ARENA       NAME
+6   SLEEPING  0x40280000  spinner.bin
+talos> kill 6
+Sent signal 15 to task 6.
+talos> wait 6
+Task 6 exited with code: 143
+talos> exec spinner.bin &
+Spawned background task: 6
+talos> fg 6
+# Press Ctrl+C -> delivers SIGINT (128 + 2 = 130)
+Task 6 exited with code: 130
+talos> exec spinner.bin
+# Press Ctrl+C -> interrupts foreground EL0t and restores talos>
+Exited with code: 130
+
+# Run the full 33-check adversarial ABI, pipe, signal & concurrency self-test (with formatted DiskFS)
 talos> exec selftest.elf
-selftest.elf: 24/24 adversarial ABI checks passed!
+selftest.elf: 33/33 adversarial ABI checks passed!
 Exited with code: 0
 
 # Inspect live per-core ticks/sec, arena slots, and DiskFS status (press 'q' to quit)
 talos> top
-Talos v1.1.0 top - uptime 3s - online CPUs 4/4 (press 'q' to quit)
+Talos v1.2.0 top - uptime 3s - online CPUs 4/4 (press 'q' to quit)
 CPU  MPIDR               STATE    IRQ_TICKS  TICKS/S    SGI_IPI
 0    0x0000000080000000  ONLINE   312        100        0
 1    0x0000000080000001  ONLINE   312        100        5
