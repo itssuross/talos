@@ -104,6 +104,15 @@ vectors:
     mov x29, xzr
     bl irq_dispatch
 
+    ldr x3, [sp, #264]
+    tst x3, #0x1f // EL0t (AArch64) has M[4:0] == 0
+    b.ne .Lirq_restore
+    bl sched_check_pending_signal
+    cbz x0, .Lirq_restore
+    add x0, x0, #128
+    b user_exit_to_kernel
+
+.Lirq_restore:
     ldp x2, x3, [sp, #256]
     msr elr_el1, x2
     msr spsr_el1, x3
@@ -127,6 +136,12 @@ vectors:
     mov x0, sp
     bl el0_sync_dispatch
 
+    bl sched_check_pending_signal
+    cbz x0, .Lel0_restore
+    add x0, x0, #128
+    b user_exit_to_kernel
+
+.Lel0_restore:
     ldp x2, x3, [sp, #256]
     msr elr_el1, x2
     msr spsr_el1, x3
