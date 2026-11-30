@@ -7,6 +7,9 @@
 .equ TCB_IS_USER,      96
 .equ TCB_FD_TABLE,     112
 .equ TCB_ARENA_MASK,   208
+.equ TCB_SIG_PENDING,  216
+.equ TCB_SIG_MASK,     220
+.equ SIG_FATAL_MASK,   0xa204 // SIGINT(2), SIGKILL(9), SIGPIPE(13), SIGTERM(15)
 .equ SYS_EXIT,         0
 .equ SYS_WRITE,        1
 .equ SYS_GETTICKS,     2
@@ -27,6 +30,7 @@
 .equ SYS_WAIT,         17
 .equ SYS_PIPE,         18
 .equ SYS_DUP2,         19
+.equ SYS_KILL,         20
 .equ SYS_WRITE_MAX,    256
 .equ SYS_OPEN_MAX_LEN, 64
 .equ SYS_READ_MAX,     4096
@@ -84,8 +88,15 @@ user_exec:
     subs x4, x4, #1
     b.ne .Lzero_fds
 
-    msr sp_el0, x1
-    msr elr_el1, x0
+    mov x19, x0
+    mov x20, x1
+    bl sched_check_pending_signal
+    cbz x0, .Lexec_enter_el0
+    add x0, x0, #128
+    b user_exit_to_kernel
+.Lexec_enter_el0:
+    msr sp_el0, x20
+    msr elr_el1, x19
     msr spsr_el1, xzr // EL0t, DAIF unmasked
 
     mov x0, xzr
@@ -132,6 +143,7 @@ user_exit_to_kernel:
     mrs x1, tpidr_el1
     str x0, [x1, #TCB_EXIT_CODE]
     str xzr, [x1, #TCB_IS_USER]
+    stp wzr, wzr, [x1, #TCB_SIG_PENDING]
     ldr x2, [x1, #TCB_USER_RET_SP]
     mov sp, x2
     mov x19, x0
@@ -211,6 +223,8 @@ syscall_dispatch:
     b.eq .Lsys_pipe
     cmp x8, #SYS_DUP2
     b.eq .Lsys_dup2
+    cmp x8, #SYS_KILL
+    b.eq .Lsys_kill
 
 .Lsys_invalid:
     mov x0, #-1
@@ -241,12 +255,38 @@ syscall_dispatch:
     b .Lsys_done
 
 .Lsys_getc:
+    adrp x0, io_getc_hook
+    ldr x0, [x0, :lo12:io_getc_hook]
+    cbz x0, .Lsys_getc_hw
+    adrp x1, io_hook_tcb
+    ldr x1, [x1, :lo12:io_hook_tcb]
+    cmp x1, x22
+    b.ne .Lsys_getc_hw
     bl irq_enable
     bl uart_getc
     mov w20, w0
     bl irq_disable
     str x20, [x19, #0]
     b .Lsys_done
+.Lsys_getc_hw:
+    bl irq_enable
+.Lsys_getc_poll:
+    bl uart_try_getc
+    tbz x0, #63, .Lsys_getc_got
+    ldr w1, [x22, #TCB_SIG_PENDING]
+    movz w2, #SIG_FATAL_MASK
+    tst w1, w2
+    b.ne .Lsys_getc_intr
+    wfi
+    b .Lsys_getc_poll
+.Lsys_getc_got:
+    mov w20, w0
+    bl irq_disable
+    str x20, [x19, #0]
+    b .Lsys_done
+.Lsys_getc_intr:
+    bl irq_disable
+    b .Lsys_invalid
 
 .Lsys_getticks:
     bl timer_get_ticks
@@ -684,6 +724,19 @@ syscall_dispatch:
     bl pipe_close_end
 .Ldup2_ret:
     str x21, [x19, #0]
+    b .Lsys_done
+
+.Lsys_kill:
+    ldp x0, x1, [x19, #0]
+    cmp x0, #4
+    b.hs .Lkill_do
+    cbnz x1, .Lsys_invalid
+    ldr x2, [x22, #TCB_ID]
+    cmp x0, x2
+    b.ne .Lsys_invalid
+.Lkill_do:
+    bl sched_send_signal
+    str x0, [x19, #0]
 
 .Lsys_done:
     ldp x23, x24, [sp, #48]
