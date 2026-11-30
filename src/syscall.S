@@ -465,6 +465,7 @@ syscall_dispatch:
     ldr x3, [x2, #0]
     cbz x3, .Lsys_invalid
     str xzr, [x2, #0]
+    stp xzr, xzr, [x2, #8]
     str xzr, [x19, #0]
     b .Lsys_done
 
