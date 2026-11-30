@@ -22,7 +22,7 @@
 .global elf64_load
 .type elf64_load, %function
 
-// ABI: File at x0 of size x1. Returns entry VA or 0 in x0. Clobbers x0–x16 and NZCV.
+// ABI: File at x0 of size x1. Returns entry VA (or 0) in x0 and highest loaded VA (or 0) in x1. Clobbers x0–x16 and NZCV.
 elf64_load:
     mov x2, #USER_BASE
     mov x3, #LOAD_LIMIT
@@ -32,7 +32,7 @@ elf64_load:
 .global elf64_load_in_arena
 .type elf64_load_in_arena, %function
 
-// ABI: File at x0 of size x1, arena_base in x2, load_limit in x3. Returns entry VA or 0 in x0. Clobbers x0–x16 and NZCV.
+// ABI: File at x0 of size x1, arena_base in x2, load_limit in x3. Returns entry VA (or 0) in x0 and highest loaded VA (or 0) in x1. Clobbers x0–x16 and NZCV.
 elf64_load_in_arena:
     cbz x0, .Linvalid
     cmp x1, #64
@@ -175,6 +175,7 @@ elf64_load_in_arena:
     b.lo .Lvalidate
     cbz w9, .Linvalid
 
+    mov x1, x6
     mrs x8, ctr_el0
     ubfx x9, x8, #16, #4 // DminLine
     and x8, x8, #15      // IminLine
@@ -191,6 +192,8 @@ elf64_load_in_arena:
     add x9, x9, x16
     add x8, x0, x8
     add x11, x9, x11
+    cmp x11, x1
+    csel x1, x11, x1, hi
     mov x12, x9
     cbz x10, .Lzero
 .Lcopy:
@@ -230,5 +233,6 @@ elf64_load_in_arena:
     ret
 .Linvalid:
     mov x0, #0
+    mov x1, #0
     ret
 .size elf64_load_in_arena, . - elf64_load_in_arena
