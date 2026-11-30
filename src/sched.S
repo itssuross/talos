@@ -19,7 +19,15 @@
 .equ TCB_FD_TABLE,    112
 .equ TCB_ARENA_MASK,  208
 .equ TCB_SPAWN_FLAGS, 212
+.equ TCB_SIG_PENDING, 216
+.equ TCB_SIG_MASK,    220
 .equ TCB_NAME_BUF,    232
+.equ SIGINT,          2
+.equ SIGKILL,         9
+.equ SIGPIPE,         13
+.equ SIGTERM,         15
+.equ SIGCHLD,         17
+.equ SIG_FATAL_MASK,  0xa204 // SIGINT(2), SIGKILL(9), SIGPIPE(13), SIGTERM(15)
 .equ READY,           1
 .equ RUNNING,         2
 .equ SLEEPING,        3
@@ -296,6 +304,8 @@ sched_spawn_user:
     str x27, [x6, #TCB_PARENT]
     lsr x8, x26, #32
     stp w26, w8, [x6, #TCB_ARENA_MASK]
+    and x9, x8, #1
+    str x9, [x6, #TCB_IS_USER]
 .Lspawn_unlock:
     adr x0, sched_lock
     bl spin_unlock
@@ -407,6 +417,14 @@ sched_sleep:
     bl timer_get_ticks
     add x22, x22, x0
     lock_current
+    ldr w0, [x20, #TCB_SIG_PENDING]
+    movz w1, #SIG_FATAL_MASK
+    tst w0, w1
+    b.eq .Lsleep_enter
+    adr x0, sched_lock
+    bl spin_unlock
+    b .Lsched_return
+.Lsleep_enter:
     str x22, [x20, #TCB_WAKE_TICK]
     mov x0, #SLEEPING
     str x0, [x20, #TCB_STATE]
@@ -414,6 +432,10 @@ sched_sleep:
     ldr w0, [x20, #TCB_AFFINITY]
     tbnz w0, #31, .Lsched_return
 .Lfallback_wait:
+    ldr w0, [x20, #TCB_SIG_PENDING]
+    movz w1, #SIG_FATAL_MASK
+    tst w0, w1
+    b.ne .Lsched_return
     bl timer_get_ticks
     sub x0, x0, x22
     cmp x0, #0
@@ -539,6 +561,7 @@ task_trampoline:
     bl sched_close_tcb_fds
     lock_current
     str x21, [x20, #TCB_EXIT_CODE]
+    str xzr, [x20, #TCB_IS_USER]
     ldr w1, [x20, #TCB_ARENA_MASK]
     cbz w1, .Ltramp_no_arena
     adr x2, arena_bitmap
@@ -554,6 +577,14 @@ task_trampoline:
     cbz x2, .Ltramp_free
     mov x3, #ZOMBIE
     str x3, [x20, #TCB_STATE]
+    ldr w4, [x2, #TCB_SIG_PENDING]
+    orr w4, w4, #(1 << SIGCHLD)
+    str w4, [x2, #TCB_SIG_PENDING]
+    ldr x5, [x2, #TCB_STATE]
+    cmp x5, #SLEEPING
+    b.ne .Ltramp_sched
+    mov x5, #READY
+    str x5, [x2, #TCB_STATE]
     b .Ltramp_sched
 .Ltramp_free:
     str xzr, [x20, #TCB_STATE]
@@ -806,6 +837,10 @@ sched_wait:
     msr daif, x22
     isb
     cbz w24, .Lwait_err
+    ldr w0, [x23, #TCB_SIG_PENDING]
+    movz w1, #SIG_FATAL_MASK
+    tst w0, w1
+    b.ne .Lwait_err
     mov x0, #1
     bl sched_sleep
     b .Lwait_loop
@@ -816,6 +851,10 @@ sched_wait:
     str xzr, [x3, #TCB_STATE]
     str xzr, [x3, #TCB_PARENT]
     str wzr, [x3, #TCB_SPAWN_FLAGS]
+    stp wzr, wzr, [x3, #TCB_SIG_PENDING]
+    ldr w4, [x23, #TCB_SIG_PENDING]
+    bic w4, w4, #(1 << SIGCHLD)
+    str w4, [x23, #TCB_SIG_PENDING]
     adr x0, sched_lock
     bl spin_unlock
     msr daif, x22
@@ -914,3 +953,131 @@ sched_close_tcb_fds:
 .Lclose_fds_noop:
     ret
 .size sched_close_tcb_fds, . - sched_close_tcb_fds
+
+.global sched_send_signal
+.type sched_send_signal, %function
+
+// ABI: Target PID in x0, signal in x1 (0 = probe, or SIGINT/SIGKILL/SIGPIPE/SIGTERM/SIGCHLD). Returns 0 or -1 in x0. Preserves DAIF and callee-saved registers.
+sched_send_signal:
+    cmp x0, #MAX_TASKS
+    b.hs .Lsig_bad
+    cbz x1, .Lsig_valid
+    cmp x1, #31
+    b.hi .Lsig_bad
+    mov w2, #1
+    lsl w2, w2, w1
+    movz w3, #SIG_FATAL_MASK
+    movk w3, #0x0002, lsl #16 // bit 17 = SIGCHLD
+    tst w2, w3
+    b.eq .Lsig_bad
+
+.Lsig_valid:
+    stp x19, x20, [sp, #-48]!
+    stp x21, x22, [sp, #16]
+    stp x23, x30, [sp, #32]
+    mov x19, x0
+    mov x20, x1
+    mov w23, #0
+    mrs x21, daif
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+
+    adr x1, tcb_table
+    add x1, x1, x19, lsl #TCB_SHIFT
+    ldr x2, [x1, #TCB_STATE]
+    cbz x2, .Lsig_deny
+    cmp x2, #ZOMBIE
+    b.eq .Lsig_deny
+    ldr x3, [x1, #TCB_IS_USER]
+    cbz x3, .Lsig_deny
+
+    cbz x20, .Lsig_ok
+    mov w4, #1
+    lsl w4, w4, w20
+    ldr w5, [x1, #TCB_SIG_PENDING]
+    orr w5, w5, w4
+    str w5, [x1, #TCB_SIG_PENDING]
+
+    movz w6, #SIG_FATAL_MASK
+    tst w4, w6
+    b.eq .Lsig_ok
+    mov w23, #1
+    cmp x2, #SLEEPING
+    b.ne .Lsig_ok
+    mov x5, #READY
+    str x5, [x1, #TCB_STATE]
+.Lsig_ok:
+    mov x22, #0
+    b .Lsig_unlock
+.Lsig_deny:
+    mov x22, #-1
+.Lsig_unlock:
+    adr x0, sched_lock
+    bl spin_unlock
+    cbz w23, .Lsig_done
+    mov w0, #0
+    mov w1, #0x0e
+    bl gic_send_sgi
+.Lsig_done:
+    msr daif, x21
+    isb
+    mov x0, x22
+    ldp x23, x30, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #48
+    ret
+.Lsig_bad:
+    mov x0, #-1
+    ret
+.size sched_send_signal, . - sched_send_signal
+
+.global sched_check_pending_signal
+.type sched_check_pending_signal, %function
+
+// ABI: Checks and dequeues lowest pending fatal signal for current TCB. Returns signal number (2/9/13/15) or 0 in x0. Preserves DAIF and callee-saved registers.
+sched_check_pending_signal:
+    mrs x1, tpidr_el1
+    ldr w2, [x1, #TCB_SIG_PENDING]
+    movz w3, #SIG_FATAL_MASK
+    tst w2, w3
+    b.ne .Lchk_sig_slow
+    mov x0, #0
+    ret
+.Lchk_sig_slow:
+    stp x19, x20, [sp, #-32]!
+    stp x21, x30, [sp, #16]
+    mrs x19, tpidr_el1
+    mrs x20, daif
+    msr daifset, #2
+    isb
+    adr x0, sched_lock
+    bl spin_lock
+
+    ldr w2, [x19, #TCB_SIG_PENDING]
+    ldr w3, [x19, #TCB_SIG_MASK]
+    bic w3, w3, #(1 << SIGKILL)
+    bic w4, w2, w3
+    movz w5, #SIG_FATAL_MASK
+    and w4, w4, w5
+    cbz w4, .Lchk_sig_zero
+    rbit w5, w4
+    clz w21, w5
+    mov w6, #1
+    lsl w6, w6, w21
+    bic w2, w2, w6
+    str w2, [x19, #TCB_SIG_PENDING]
+    b .Lchk_sig_unlock
+.Lchk_sig_zero:
+    mov w21, #0
+.Lchk_sig_unlock:
+    adr x0, sched_lock
+    bl spin_unlock
+    msr daif, x20
+    isb
+    uxtw x0, w21
+    ldp x21, x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+    ret
+.size sched_check_pending_signal, . - sched_check_pending_signal
