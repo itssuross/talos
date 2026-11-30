@@ -547,6 +547,192 @@ _start:
     svc #0
     cbnz x0, .Lfail
 
+    mov x20, #25
+    adr x0, .Ldisk_u_a
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cbnz x0, .Lfail
+    mov x21, x0
+    adr x1, .Lu_a_data
+    mov x2, #13
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #13
+    b.ne .Lfail
+    adr x0, .Ldisk_u_a
+    mov x8, #SYS_OPEN
+    svc #0
+    cmp x0, #1
+    b.ne .Lfail
+    mov x22, x0
+    adr x0, .Ldisk_u_a
+    mov x8, #SYS_UNLINK
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_u_b
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cmp x0, #2
+    b.ne .Lfail
+    mov x23, x0
+    adr x1, .Lu_b_data
+    mov x2, #19
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #19
+    b.ne .Lfail
+    mov x0, x23
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x22
+    add x1, sp, #128
+    mov x2, #19
+    mov x8, #SYS_READ
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x21
+    adr x1, .Lu_hack
+    mov x2, #6
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x22
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x21
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_u_b
+    mov x8, #SYS_OPEN
+    svc #0
+    cbnz x0, .Lfail
+    mov x21, x0
+    stp xzr, xzr, [sp, #128]
+    stp xzr, xzr, [sp, #144]
+    mov x0, x21
+    add x1, sp, #128
+    mov x2, #32
+    mov x8, #SYS_READ
+    svc #0
+    cmp x0, #19
+    b.ne .Lfail
+    ldp x2, x3, [sp, #128]
+    adr x4, .Lu_b_data
+    ldp x5, x6, [x4]
+    cmp x2, x5
+    ccmp x3, x6, #0, eq
+    b.ne .Lfail
+    ldrh w2, [sp, #144]
+    ldrh w5, [x4, #16]
+    cmp w2, w5
+    b.ne .Lfail
+    ldrb w2, [sp, #146]
+    ldrb w5, [x4, #18]
+    cmp w2, w5
+    b.ne .Lfail
+    adr x0, .Ldisk_u_b
+    mov x1, #0
+    mov x8, #SYS_CREATE
+    svc #0
+    cmp x0, #1
+    b.ne .Lfail
+    mov x22, x0
+    adr x1, .Lu_trunc
+    mov x2, #8
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #8
+    b.ne .Lfail
+    mov x0, x21
+    add x1, sp, #128
+    mov x2, #8
+    mov x8, #SYS_READ
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+    mov x0, x21
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    mov x0, x22
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_u_b
+    mov x8, #SYS_UNLINK
+    svc #0
+    cbnz x0, .Lfail
+
+    mov x20, #26
+    adrp x21, selftest_bss_guard
+    add x21, x21, :lo12:selftest_bss_guard
+    ldr x0, [x21]
+    cbnz x0, .Lfail
+    movz x22, #0x1337
+    movk x22, #0xcafe, lsl #16
+    str x22, [x21]
+    adr x0, .Lhello
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x23, x0
+    mov x1, sp
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x23
+    b.ne .Lfail
+    ldr x0, [sp]
+    cbnz x0, .Lfail
+    ldr x0, [x21]
+    cmp x0, x22
+    b.ne .Lfail
+    adr x0, .Ldisk_bigbss
+    mov x1, #1
+    mov x8, #SYS_CREATE
+    svc #0
+    cbnz x0, .Lfail
+    mov x21, x0
+    adr x1, .Lbigbss_img
+    mov x2, #(.Lbigbss_end - .Lbigbss_img)
+    mov x8, #SYS_FD_WRITE
+    svc #0
+    cmp x0, #(.Lbigbss_end - .Lbigbss_img)
+    b.ne .Lfail
+    mov x0, x21
+    mov x8, #SYS_CLOSE
+    svc #0
+    cbnz x0, .Lfail
+    adr x0, .Ldisk_bigbss
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmn x0, #1
+    b.ne .Lfail
+
+    mov x20, #27
+    adr x0, .Lfault
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lfail
+    mov x21, x0
+    str xzr, [sp, #128]
+    add x1, sp, #128
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lfail
+    ldr x2, [sp, #128]
+    cmn x2, #1
+    b.ne .Lfail
+
     adr x0, .Lpass_msg
     mov x1, #(.Lpass_end - .Lpass_msg)
     mov x8, #SYS_WRITE
@@ -567,6 +753,81 @@ _start:
     svc #0
 .size _start, . - _start
 
+.section .text, "ax"
+.balign 8
+.Lbigbss_img:
+    .byte 0x7f, 'E', 'L', 'F', 2, 1, 1, 0
+    .quad 0
+    .hword 2
+    .hword 183
+    .word 1
+    .quad 0x40200080
+    .quad 64
+    .quad 0
+    .word 0
+    .hword 64
+    .hword 56
+    .hword 1
+    .hword 0, 0, 0
+    .word 1
+    .word 7
+    .quad 0
+    .quad 0x40200000
+    .quad 0x40200000
+    .quad (.Lbigbss_end - .Lbigbss_img)
+    .quad 0x81000
+    .quad 0x1000
+    .quad 0
+.Lbigbss_code:
+    sub sp, sp, #16
+    movz x19, #0x4028, lsl #16
+    ldr x0, [x19]
+    cbnz x0, .Lbigbss_fail
+    movz x20, #0x1337
+    movk x20, #0xcafe, lsl #16
+    str x20, [x19]
+    adr x0, .Lbigbss_child
+    mov x8, #SYS_SPAWN
+    svc #0
+    cmp x0, #4
+    b.lt .Lbigbss_fail
+    mov x21, x0
+    mov x1, sp
+    mov x8, #SYS_WAIT
+    svc #0
+    cmp x0, x21
+    b.ne .Lbigbss_fail
+    ldr x0, [sp]
+    cbnz x0, .Lbigbss_fail
+    ldr x0, [x19]
+    cmp x0, x20
+    b.ne .Lbigbss_fail
+    adr x0, .Lbigbss_ok_msg
+    mov x1, #(.Lbigbss_ok_end - .Lbigbss_ok_msg)
+    mov x8, #SYS_WRITE
+    svc #0
+    add sp, sp, #16
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+.Lbigbss_fail:
+    add sp, sp, #16
+    mov x0, #77
+    mov x8, #SYS_EXIT
+    svc #0
+.Lbigbss_child:
+    .asciz "hello.bin"
+.Lbigbss_ok_msg:
+    .ascii "bigbss.elf: Slot 1 .bss intact across SYS_SPAWN!\n"
+.Lbigbss_ok_end:
+.balign 8
+.Lbigbss_end:
+
+.section .bss, "aw", @nobits
+.balign 8
+selftest_bss_guard:
+    .quad 0
+
 .section .rodata, "a"
 .balign 8
 .Lmotd_slice:
@@ -577,6 +838,15 @@ _start:
 .balign 8
 .Lpersist_data:
     .ascii "EL0-PERSIST-V110\n"
+.balign 8
+.Lu_b_data:
+    .ascii "SECRET_B_DATA_12345"
+.Lu_a_data:
+    .ascii "AAAA_ORIGINAL"
+.Lu_hack:
+    .ascii "HACKED"
+.Lu_trunc:
+    .ascii "NEW_DATA"
 .Ldisk_part1:
     .ascii "TalosDisk"
 .Ldisk_part2:
@@ -587,6 +857,10 @@ _start:
     .asciz "about.txt"
 .Lreader:
     .asciz "reader.bin"
+.Lhello:
+    .asciz "hello.bin"
+.Lfault:
+    .asciz "fault.bin"
 .Lmissing:
     .asciz "missing.txt"
 .Ldisk_empty:
@@ -597,8 +871,14 @@ _start:
     .asciz "/disk/self.txt"
 .Ldisk_boot:
     .asciz "/disk/el0boot.txt"
+.Ldisk_u_a:
+    .asciz "/disk/u_a.txt"
+.Ldisk_u_b:
+    .asciz "/disk/u_b.txt"
+.Ldisk_bigbss:
+    .asciz "/disk/bigbss.elf"
 .Lpass_msg:
-    .ascii "selftest.elf: 24/24 adversarial ABI checks passed!\n"
+    .ascii "selftest.elf: 27/27 adversarial ABI checks passed!\n"
 .Lpass_end:
 .Lfail_msg:
     .ascii "selftest.elf: FAILED check\n"
