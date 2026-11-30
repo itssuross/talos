@@ -298,6 +298,20 @@ shell_readline:
     mov w0, #10
     ret
 
+// ABI: Resets UART I/O hooks and discards any pending '>' capture without flushing. Clobbers x0.
+.Lredir_abort:
+    adrp x0, io_putc_hook
+    str xzr, [x0, :lo12:io_putc_hook]
+    adrp x0, io_getc_hook
+    str xzr, [x0, :lo12:io_getc_hook]
+    adrp x0, io_hook_tcb
+    str xzr, [x0, :lo12:io_hook_tcb]
+    adrp x0, redir_out_mode
+    str wzr, [x0, :lo12:redir_out_mode]
+    adrp x0, redir_out_len
+    str xzr, [x0, :lo12:redir_out_len]
+    ret
+
 // ABI: Resets UART I/O hooks and flushes pending '>' capture if active. Clobbers caller-saved registers and NZCV.
 .Lredir_finish:
     stp x19, x20, [sp, #-32]!
@@ -306,6 +320,8 @@ shell_readline:
     str xzr, [x0, :lo12:io_putc_hook]
     adrp x0, io_getc_hook
     str xzr, [x0, :lo12:io_getc_hook]
+    adrp x0, io_hook_tcb
+    str xzr, [x0, :lo12:io_hook_tcb]
     adrp x0, redir_out_mode
     add x0, x0, :lo12:redir_out_mode
     ldr w19, [x0]
@@ -614,8 +630,7 @@ shell_readline:
     b .Lredir_setup_ret
 
 .Lredir_syntax_err:
-    adrp x0, io_getc_hook
-    str xzr, [x0, :lo12:io_getc_hook]
+    bl .Lredir_abort
     puts_label .Lredir_usage_err
     b .Lredir_setup_fail
 .Lredir_in_missing:
@@ -707,7 +722,7 @@ shell_run:
     match_command reboot
     match_command halt
 
-    bl .Lredir_finish
+    bl .Lredir_abort
     puts_label .Lunknown
     mov x0, x19
     bl uart_puts
@@ -812,6 +827,7 @@ shell_run:
     puts_label .Lmkfs_ok
     b .Lcmd_done
 .Lmkfs_err:
+    bl .Lredir_abort
     puts_label .Lmkfs_fail
     b .Lcmd_done
 
@@ -828,6 +844,7 @@ shell_run:
     add x1, x1, :lo12:.Larg_disk_slash
     bl strcmp
     cbz w0, .Lcmd_diskls
+    bl .Lredir_abort
     puts_label .Lls_not_found
     b .Lcmd_done
 
@@ -891,6 +908,7 @@ shell_run:
     b .Lcmd_done
 
 .Ldisk_unfmt:
+    bl .Lredir_abort
     puts_label .Ldiskfs_unfmt_text
     b .Lcmd_done
 
@@ -949,9 +967,11 @@ shell_run:
     b .Lcat_disk_chunk
 
 .Lcat_usage:
+    bl .Lredir_abort
     puts_label .Lcat_usage_text
     b .Lcmd_done
 .Lcat_not_found:
+    bl .Lredir_abort
     puts_label .Lcat_not_found_text
     b .Lcmd_done
 
@@ -1008,9 +1028,11 @@ shell_run:
     puts_label .Lblk_period
     b .Lcmd_done
 .Lwrite_usage:
+    bl .Lredir_abort
     puts_label .Lwrite_usage_text
     b .Lcmd_done
 .Lwrite_err:
+    bl .Lredir_abort
     puts_label .Lwrite_err_text
     b .Lcmd_done
 
@@ -1032,12 +1054,15 @@ shell_run:
     puts_label .Lblk_period
     b .Lcmd_done
 .Lrm_usage:
+    bl .Lredir_abort
     puts_label .Lrm_usage_text
     b .Lcmd_done
 .Lrm_bad_path:
+    bl .Lredir_abort
     puts_label .Lrm_ro_text
     b .Lcmd_done
 .Lrm_missing:
+    bl .Lredir_abort
     puts_label .Lrm_not_found_text
     b .Lcmd_done
 
@@ -1161,15 +1186,19 @@ shell_run:
     bl uart_putdec
     b .Lnewline
 .Lexec_usage:
+    bl .Lredir_abort
     puts_label .Lexec_usage_text
     b .Lcmd_done
 .Lexec_not_found:
+    bl .Lredir_abort
     puts_label .Lexec_not_found_text
     b .Lcmd_done
 .Lexec_not_exec:
+    bl .Lredir_abort
     puts_label .Lexec_not_exec_text
     b .Lcmd_done
 .Lexec_spawn_err:
+    bl .Lredir_abort
     puts_label .Lexec_spawn_fail_text
     b .Lcmd_done
 
@@ -1210,10 +1239,12 @@ shell_run:
     b .Lcmd_done
 .Lwait_bad_arg:
     add sp, sp, #16
+    bl .Lredir_abort
     puts_label .Lwait_usage_text
     b .Lcmd_done
 .Lwait_bad_id:
     add sp, sp, #16
+    bl .Lredir_abort
     puts_label .Lwait_none_text
     b .Lcmd_done
 
@@ -1259,6 +1290,7 @@ shell_run:
     puts_label .Luser_fault_done
     b .Lcmd_done
 .Luser_usage:
+    bl .Lredir_abort
     puts_label .Luser_usage_text
     b .Lcmd_done
 
@@ -1421,6 +1453,7 @@ shell_run:
     bl uart_puts
     b .Lcmd_done
 .Lblk_absent:
+    bl .Lredir_abort
     puts_label .Lblk_missing
     b .Lcmd_done
 
@@ -1501,6 +1534,7 @@ shell_run:
     puts_label .Lblk_period
     b .Lcmd_done
 .Lblk_bad_args:
+    bl .Lredir_abort
     adrp x0, .Lblk_read_usage
     add x0, x0, :lo12:.Lblk_read_usage
     adrp x1, .Lblk_write_usage
@@ -1510,9 +1544,11 @@ shell_run:
     bl uart_puts
     b .Lcmd_done
 .Lblk_read_error:
+    bl .Lredir_abort
     puts_label .Lblk_read_failed
     b .Lcmd_done
 .Lblk_write_error:
+    bl .Lredir_abort
     puts_label .Lblk_write_failed
     b .Lcmd_done
 
@@ -1533,20 +1569,21 @@ shell_run:
     bl uart_putc
     b .Lcmd_done
 .Lpeek_usage:
+    bl .Lredir_abort
     puts_label .Lusage
     b .Lcmd_done
 
 .Lcmd_brk:
-    bl .Lredir_finish
+    bl .Lredir_abort
     puts_label .Lbrk_text
     brk #0x42
     b .Lcmd_done
 .Lcmd_reboot:
-    bl .Lredir_finish
+    bl .Lredir_abort
     puts_label .Lreboot_text
     b psci_system_reset
 .Lcmd_halt:
-    bl .Lredir_finish
+    bl .Lredir_abort
     puts_label .Lhalt_text
     b psci_system_off
 .size shell_run, . - shell_run
