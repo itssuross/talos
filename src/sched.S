@@ -536,23 +536,10 @@ sched_alloc_arena:
     str w3, [x1]
     adr x0, sched_lock
     bl spin_unlock
-    msr daif, x20
-    isb
     mov x21, #USER_ARENA_BASE
     mov x22, #USER_ARENA_END
-    mov x0, x21
-    mov x1, x22
-    bl .Lzero_arena_range
-    msr daifset, #2
-    isb
-    adr x0, sched_lock
-    bl spin_lock
-    adr x1, arena_bitmap
-    ldr w2, [x1]
-    bic w2, w2, #0x06
-    str w2, [x1]
-    mov w23, #0x09
-    b .Lalloc_unlock_ok
+    mov w23, #0x0f
+    b .Lalloc_zero_tail
 .Lalloc_fg_slot0:
     orr w2, w2, #0x01
     str w2, [x1]
@@ -595,12 +582,6 @@ sched_alloc_arena:
     mov x0, x21
     mov x1, x22
     bl .Lzero_arena_range
-    b .Lalloc_done
-.Lalloc_unlock_ok:
-    adr x0, sched_lock
-    bl spin_unlock
-    msr daif, x20
-    isb
     b .Lalloc_done
 .Lalloc_fail:
     adr x0, sched_lock
