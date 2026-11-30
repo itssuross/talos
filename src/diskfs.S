@@ -24,6 +24,9 @@ diskfs_lock:
     .word 0
 diskfs_mounted:
     .word 0
+.balign 4
+diskfs_slot_gen:
+    .skip (DISKFS_MAX_FILES * 4)
 .balign 16
 diskfs_sb_buf:
     .skip 512
@@ -239,6 +242,18 @@ diskfs_io_buf:
     ldp x19, x20, [sp], #32
     ret
 
+// ABI: Slot (0..15) in w0, diskfs_lock held. Increments diskfs_slot_gen[slot] (1..0x7fffffff) and returns new gen in w0. Clobbers x1–x2 and NZCV.
+.Lbump_slot_gen:
+    adr x1, diskfs_slot_gen
+    ldr w2, [x1, w0, uxtw #2]
+    add w2, w2, #1
+    bic w2, w2, #0x80000000
+    cmp w2, #0
+    cinc w2, w2, eq
+    str w2, [x1, w0, uxtw #2]
+    mov w0, w2
+    ret
+
 .global diskfs_init
 .type diskfs_init, %function
 
@@ -339,6 +354,13 @@ diskfs_format:
     adr x1, diskfs_mounted
     mov w2, #1
     str w2, [x1]
+    mov w20, #0
+.Lfmt_bump_gen:
+    mov w0, w20
+    bl .Lbump_slot_gen
+    add w20, w20, #1
+    cmp w20, #DISKFS_MAX_FILES
+    b.lo .Lfmt_bump_gen
     mov x20, #0
     b .Lfmt_unlock
 .Lfmt_fail:
@@ -359,7 +381,7 @@ diskfs_format:
 .type diskfs_lookup, %function
 .type diskfs_open, %function
 
-// ABI: Filename in x0. Returns directory slot (0..15) or -1 in x0. Preserves DAIF and callee-saved registers.
+// ABI: Filename in x0. Returns packed handle ((gen << 32) | slot) or -1 in x0. Preserves DAIF and callee-saved registers.
 diskfs_lookup:
 diskfs_open:
     stp x19, x20, [sp, #-32]!
@@ -377,7 +399,14 @@ diskfs_open:
     tbnz x0, #63, .Lopen_unlock_err
     mov x0, x19
     bl .Llookup_locked
-    mov x19, x0
+    tbnz x0, #63, .Lopen_unlock_err
+    adr x1, diskfs_slot_gen
+    ldr w2, [x1, w0, uxtw #2]
+    cbnz w2, .Lopen_pack
+    mov w2, #1
+    str w2, [x1, w0, uxtw #2]
+.Lopen_pack:
+    orr x19, x0, x2, lsl #32
     b .Lopen_unlock
 .Lopen_unlock_err:
     mov x19, #-1
@@ -399,7 +428,7 @@ diskfs_open:
 .global diskfs_create
 .type diskfs_create, %function
 
-// ABI: Filename in x0, flags in x1 (non-zero marks EXEC). Creates or truncates entry; returns slot (0..15) or -1 in x0. Preserves DAIF and callee-saved registers.
+// ABI: Filename in x0, flags in x1 (non-zero marks EXEC). Creates or truncates entry; returns packed handle ((gen << 32) | slot) or -1 in x0. Preserves DAIF and callee-saved registers.
 diskfs_create:
     stp x19, x20, [sp, #-48]!
     stp x21, x22, [sp, #16]
@@ -440,12 +469,15 @@ diskfs_create:
     adr x1, diskfs_dir_buf
     bl blk_write_sector
     cbnz x0, .Lcreate_err
-    cbz w23, .Lcreate_ok
+    mov w0, w22
+    bl .Lbump_slot_gen
+    mov w20, w0
+    cbz w23, .Lcreate_ok_pack
     mov x0, #0
     adr x1, diskfs_sb_buf
     bl blk_write_sector
     cbnz x0, .Lcreate_err
-    b .Lcreate_ok
+    b .Lcreate_ok_pack
 
 .Lcreate_new:
     mov w22, #0
@@ -487,8 +519,12 @@ diskfs_create:
     adr x1, diskfs_dir_buf
     bl blk_write_sector
     cbnz x0, .Lcreate_err
-.Lcreate_ok:
-    mov x0, x22
+    mov w0, w22
+    bl .Lbump_slot_gen
+    mov w20, w0
+.Lcreate_ok_pack:
+    uxtw x22, w22
+    orr x0, x22, x20, lsl #32
     b .Lcreate_unlock
 .Lcreate_err:
     mov x0, #-1
@@ -512,10 +548,13 @@ diskfs_create:
 .global diskfs_read
 .type diskfs_read, %function
 
-// ABI: Slot in x0, offset in x1, dest buf in x2, len in x3. Returns bytes read (0 at EOF) or -1 in x0. Preserves DAIF and callee-saved registers.
+// ABI: Handle ((gen << 32) | slot) in x0, offset in x1, dest buf in x2, len in x3. Returns bytes read (0 at EOF) or -1 in x0. Preserves DAIF and callee-saved registers.
 diskfs_read:
-    cmp x0, #DISKFS_MAX_FILES
+    uxtw x4, w0
+    cmp x4, #DISKFS_MAX_FILES
     b.hs .Lread_bad
+    lsr x5, x0, #32
+    cbz x5, .Lread_bad
     cbnz x2, .Lread_enter
     cbnz x3, .Lread_bad
 .Lread_enter:
@@ -535,6 +574,12 @@ diskfs_read:
     mov w0, #0
     bl .Lload_superblock
     tbnz x0, #63, .Lread_err
+    lsr x1, x19, #32
+    uxtw x19, w19
+    adr x2, diskfs_slot_gen
+    ldr w3, [x2, x19, lsl #2]
+    cmp x1, x3
+    b.ne .Lread_err
 
     lsr x0, x19, #3
     add x0, x0, #DISKFS_DIR_START
@@ -606,10 +651,13 @@ diskfs_read:
 .global diskfs_write
 .type diskfs_write, %function
 
-// ABI: Slot in x0, offset in x1, src buf in x2, len in x3. Returns bytes written or -1 in x0. Preserves DAIF and callee-saved registers.
+// ABI: Handle ((gen << 32) | slot) in x0, offset in x1, src buf in x2, len in x3. Returns bytes written or -1 in x0. Preserves DAIF and callee-saved registers.
 diskfs_write:
-    cmp x0, #DISKFS_MAX_FILES
+    uxtw x4, w0
+    cmp x4, #DISKFS_MAX_FILES
     b.hs .Lwrite_bad
+    lsr x5, x0, #32
+    cbz x5, .Lwrite_bad
     cbnz x2, .Lwrite_enter
     cbnz x3, .Lwrite_bad
 .Lwrite_enter:
@@ -632,6 +680,12 @@ diskfs_write:
     bl .Lload_superblock
     tbnz x0, #63, .Lwrite_err
     mov x24, x0 // total_sectors
+    lsr x1, x19, #32
+    uxtw x19, w19
+    adr x2, diskfs_slot_gen
+    ldr w3, [x2, x19, lsl #2]
+    cmp x1, x3
+    b.ne .Lwrite_err
 
     lsr x0, x19, #3
     add x0, x0, #DISKFS_DIR_START
@@ -843,6 +897,8 @@ diskfs_unlink:
     adr x1, diskfs_dir_buf
     bl blk_write_sector
     cbnz x0, .Lunlink_err
+    mov w0, w21
+    bl .Lbump_slot_gen
     cbz w19, .Lunlink_ok
     mov x0, #0
     adr x1, diskfs_sb_buf
@@ -872,9 +928,10 @@ diskfs_unlink:
 .global diskfs_get_entry
 .type diskfs_get_entry, %function
 
-// ABI: Slot (0..15) in x0, 64-byte output buffer in x1. Returns 1 if in use, 0 if empty, or -1 on error/unformatted. Preserves DAIF and callee-saved registers.
+// ABI: Raw slot (0..15) or handle ((gen << 32) | slot) in x0, 64-byte output buffer in x1. Returns 1 if in use, 0 if empty, or -1 on error/unformatted/stale. Preserves DAIF and callee-saved registers.
 diskfs_get_entry:
-    cmp x0, #DISKFS_MAX_FILES
+    uxtw x4, w0
+    cmp x4, #DISKFS_MAX_FILES
     b.hs .Lgent_bad
     cbz x1, .Lgent_bad
     stp x19, x20, [sp, #-32]!
@@ -889,6 +946,14 @@ diskfs_get_entry:
     mov w0, #0
     bl .Lload_superblock
     tbnz x0, #63, .Lgent_err
+    lsr x1, x19, #32
+    uxtw x19, w19
+    cbz x1, .Lgent_read
+    adr x2, diskfs_slot_gen
+    ldr w3, [x2, x19, lsl #2]
+    cmp x1, x3
+    b.ne .Lgent_err
+.Lgent_read:
     lsr x0, x19, #3
     add x0, x0, #DISKFS_DIR_START
     adr x1, diskfs_dir_buf
