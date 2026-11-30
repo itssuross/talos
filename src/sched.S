@@ -28,6 +28,10 @@
 .equ USER_ARENA_BASE, 0x40200000
 .equ USER_ARENA_END,  0x40400000
 .equ ARENA_SLOT_SIZE, 0x00080000
+.equ FD_MAX,          4
+.equ FD_ENTRY_SIZE,   24
+.equ FD_PIPE_RD,      4
+.equ FD_PIPE_WR,      5
 
 .section .bss, "aw", @nobits
 .balign 4
@@ -170,7 +174,7 @@ sched_spawn:
 
 // ABI: Name in x0, entry in x1, arg in x2, arena_base in x3, arena_end in x4, arena_mask in w5, parent_tcb in x6, spawn_flags in w7. Returns ID or -1 in x0. Preserves DAIF and callee-saved registers.
 sched_spawn_user:
-    stp x19, x20, [sp, #-80]!
+    stp x19, x20, [sp, #-176]!
     stp x21, x22, [sp, #16]
     stp x23, x24, [sp, #32]
     stp x25, x26, [sp, #48]
@@ -183,6 +187,46 @@ sched_spawn_user:
     uxtw x26, w5
     bfi x26, x7, #32, #32
     mov x27, x6
+    add x8, sp, #80
+    mov x9, #6
+.Lzero_inherit_fds:
+    stp xzr, xzr, [x8], #16
+    subs x9, x9, #1
+    b.ne .Lzero_inherit_fds
+
+    tbz w7, #1, .Linherit_done
+    cbz x27, .Linherit_done
+    mov x23, #0
+.Linherit_scan:
+    add x8, x23, x23, lsl #1
+    lsl x8, x8, #3
+    add x9, x27, #TCB_FD_TABLE
+    add x9, x9, x8
+    ldr x10, [x9, #0]
+    cmp x10, #FD_PIPE_RD
+    b.eq .Linherit_pipe
+    cmp x10, #FD_PIPE_WR
+    b.ne .Linherit_next
+.Linherit_pipe:
+    ldr x0, [x9, #8]
+    cmp x10, #FD_PIPE_WR
+    cset w1, eq
+    bl pipe_ref_inc
+    cbnz x0, .Linherit_next
+    add x8, x23, x23, lsl #1
+    lsl x8, x8, #3
+    add x9, x27, #TCB_FD_TABLE
+    add x9, x9, x8
+    ldp x10, x11, [x9, #0]
+    add x9, sp, #80
+    add x9, x9, x8
+    stp x10, x11, [x9, #0]
+    str xzr, [x9, #16]
+.Linherit_next:
+    add x23, x23, #1
+    cmp x23, #FD_MAX
+    b.lo .Linherit_scan
+.Linherit_done:
     mrs x22, daif
     msr daifset, #2
     isb
@@ -206,6 +250,15 @@ sched_spawn_user:
     stp xzr, xzr, [x7], #16
     subs x8, x8, #16
     b.ne .Lzero_tcb
+
+    add x7, sp, #80
+    add x8, x6, #TCB_FD_TABLE
+    mov x9, #6
+.Lcopy_inherit_fds:
+    ldp x10, x11, [x7], #16
+    stp x10, x11, [x8], #16
+    subs x9, x9, #1
+    b.ne .Lcopy_inherit_fds
 
     add x9, x6, #TCB_NAME_BUF
     str x9, [x6, #TCB_NAME]
@@ -246,10 +299,33 @@ sched_spawn_user:
 .Lspawn_unlock:
     adr x0, sched_lock
     bl spin_unlock
-    tbnz x23, #63, .Lspawn_done
+    tbnz x23, #63, .Lspawn_rollback
     mov w0, #0
     mov w1, #0x0e
     bl gic_send_sgi
+    b .Lspawn_done
+.Lspawn_rollback:
+    mov x19, #0
+.Lrb_loop:
+    add x8, x19, x19, lsl #1
+    lsl x8, x8, #3
+    add x9, sp, #80
+    add x9, x9, x8
+    ldp x10, x0, [x9, #0]
+    cmp x10, #FD_PIPE_RD
+    b.eq .Lrb_close_rd
+    cmp x10, #FD_PIPE_WR
+    b.ne .Lrb_next
+    mov w1, #1
+    bl pipe_close_end
+    b .Lrb_next
+.Lrb_close_rd:
+    mov w1, #0
+    bl pipe_close_end
+.Lrb_next:
+    add x19, x19, #1
+    cmp x19, #FD_MAX
+    b.lo .Lrb_loop
 .Lspawn_done:
     msr daif, x22
     isb
@@ -258,7 +334,7 @@ sched_spawn_user:
     ldp x25, x26, [sp, #48]
     ldp x23, x24, [sp, #32]
     ldp x21, x22, [sp, #16]
-    ldp x19, x20, [sp], #80
+    ldp x19, x20, [sp], #176
     ret
 .size sched_spawn_user, . - sched_spawn_user
 
@@ -459,6 +535,8 @@ task_trampoline:
     mov x21, x0
     msr daifset, #2
     isb
+    mrs x0, tpidr_el1
+    bl sched_close_tcb_fds
     lock_current
     str x21, [x20, #TCB_EXIT_CODE]
     ldr w1, [x20, #TCB_ARENA_MASK]
@@ -802,3 +880,37 @@ sched_detach_el0_children:
 .Ldetach_noop:
     ret
 .size sched_detach_el0_children, . - sched_detach_el0_children
+
+.global sched_close_tcb_fds
+.type sched_close_tcb_fds, %function
+
+// ABI: TCB pointer in x0 (sched_lock must NOT be held). Closes all open FD slots including pipe ends. Preserves DAIF and callee-saved registers.
+sched_close_tcb_fds:
+    cbz x0, .Lclose_fds_noop
+    stp x19, x20, [sp, #-32]!
+    str x30, [sp, #16]
+    add x19, x0, #TCB_FD_TABLE
+    mov x20, #FD_MAX
+.Lclose_fds_loop:
+    ldp x1, x0, [x19, #0]
+    str xzr, [x19, #0]
+    stp xzr, xzr, [x19, #8]
+    cmp x1, #FD_PIPE_RD
+    b.eq .Lclose_fd_rd
+    cmp x1, #FD_PIPE_WR
+    b.ne .Lclose_fds_next
+    mov w1, #1
+    bl pipe_close_end
+    b .Lclose_fds_next
+.Lclose_fd_rd:
+    mov w1, #0
+    bl pipe_close_end
+.Lclose_fds_next:
+    add x19, x19, #FD_ENTRY_SIZE
+    subs x20, x20, #1
+    b.ne .Lclose_fds_loop
+    ldr x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+.Lclose_fds_noop:
+    ret
+.size sched_close_tcb_fds, . - sched_close_tcb_fds
