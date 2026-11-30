@@ -5,6 +5,7 @@
 .equ SYS_OPEN,     4
 .equ SYS_READ,     5
 .equ SYS_CLOSE,    6
+.equ SYS_SLEEP,    8
 .equ SYS_BLK_READ, 9
 .equ SYS_BLK_WRITE, 10
 
@@ -77,6 +78,7 @@ ramfs_table:
     .quad .Lname_reader, .Lfile_reader_start, .Lfile_reader_end - .Lfile_reader_start, 1
     .quad .Lname_fault,  .Lfile_fault_start,  .Lfile_fault_end - .Lfile_fault_start,   1
     .quad .Lname_blktest, .Lfile_blktest_start, .Lfile_blktest_end - .Lfile_blktest_start, 1
+    .quad .Lname_spinner, .Lfile_spinner_start, .Lfile_spinner_end - .Lfile_spinner_start, 1
     .quad .Lname_echo, .Lfile_echo_start, .Lfile_echo_end - .Lfile_echo_start, 1
     .quad .Lname_sysinfo, .Lfile_sysinfo_start, .Lfile_sysinfo_end - .Lfile_sysinfo_start, 1
     .quad .Lname_selftest, .Lfile_selftest_start, .Lfile_selftest_end - .Lfile_selftest_start, 1
@@ -95,6 +97,8 @@ ramfs_table:
 
 .Lname_blktest:
     .asciz "blktest.bin"
+.Lname_spinner:
+    .asciz "spinner.bin"
 
 .Lname_echo:
     .asciz "echo.elf"
@@ -226,6 +230,14 @@ ramfs_table:
 .Lblktest_msg:
     .ascii "blktest.bin: VirtIO-Blk EL0 read/write verified!\n"
 .Lfile_blktest_end:
+
+.balign 4
+.Lfile_spinner_start:
+    mov x0, #25
+    mov x8, #SYS_SLEEP
+    svc #0
+    b .Lfile_spinner_start
+.Lfile_spinner_end:
 
 .balign 8
 .Lfile_echo_start:
