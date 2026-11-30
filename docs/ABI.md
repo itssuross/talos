@@ -1,6 +1,6 @@
-# Talos v1.2.0 Kernel & Userspace ABI
+# Talos v1.2.1 Kernel & Userspace ABI
 
-This document defines the **Talos v1.2.0** hardware interface, virtual memory map, `EL0t` syscall ABI, kernel ring-buffer pipe & signal semantics, executable loader rules, `TalosFS` RAMFS layout, and `TalosDiskFS` persistent on-disk format. All **v1.0** (`0`–`11`) and **v1.1** (`12`–`17`) syscalls, register conventions, and filesystem structures remain 100% backward-compatible.
+This document defines the **Talos v1.2.1** hardware interface, virtual memory map, `EL0t` syscall ABI, kernel ring-buffer pipe & signal semantics, executable loader rules, `TalosFS` RAMFS layout, and `TalosDiskFS` persistent on-disk format. All **v1.0** (`0`–`11`) and **v1.1** (`12`–`17`) syscalls, register conventions, and filesystem structures remain 100% backward-compatible.
 
 ## 1. Target Hardware & Physical Memory Map
 
@@ -68,10 +68,10 @@ User programs invoke kernel services using `svc #0`:
 | `5` | `SYS_READ` | `(fd, buf, count)` -> `n \| -1` | Validates open `fd` in `0..3` (`TalosFS`, `TalosDiskFS` with generation match, or `FD_PIPE_RD`), `buf` strictly within `[arena_base, arena_end - 1]` (even when `count == 0`), `count <= 4096`, and `[buf, buf + count)` within `[arena_base, arena_end)`; rejects `FD_PIPE_WR`; on `FD_PIPE_RD` blocks until bytes arrive or all writers close (`0` EOF); returns bytes read or `-1`. |
 | `6` | `SYS_CLOSE` | `(fd)` -> `0 \| -1` | Validates open `fd` in `0..3` on the calling TCB, decrements kernel pipe refcount if `FD_PIPE_RD`/`FD_PIPE_WR` (freeing the pipe when `readers == 0 && writers == 0`), marks the slot free, and returns `0` or `-1`. |
 | `7` | `SYS_CPU_ID` | `()` -> `cpu` | Returns executing Cortex-A72 core ID (`MPIDR_EL1 & 0xFF`, `0..3`). |
-| `8` | `SYS_SLEEP` | `(ticks)` -> `0` | Sleeps calling task for `ticks` Core 0 timer ticks (`0` yields immediately; durations above `INT64_MAX` are clamped to `INT64_MAX`; wakes promptly on pending fatal signals); returns `0`. |
+| `8` | `SYS_SLEEP` | `(ticks)` -> `0` | Sleeps calling task for `ticks` Core 0 timer ticks (`0` yields immediately; durations above `INT64_MAX` are clamped to `INT64_MAX`; enforces `wake_tick` across non-fatal `SIGCHLD` wakeups while waking promptly on pending fatal signals); returns `0`. |
 | `9` | `SYS_BLK_READ` | `(sector, buf)` -> `0 \| -1` | Validates `buf` in `[arena_base, arena_end - 512]` and `sector < capacity`; reads a 512-byte VirtIO-Blk sector into `buf`; returns `0` or `-1`. |
 | `10` | `SYS_BLK_WRITE` | `(sector, buf)` -> `0 \| -1` | Validates `buf` in `[arena_base, arena_end - 512]`, writable media, and `sector < capacity`; writes a 512-byte VirtIO-Blk sector from `buf`; returns `0` or `-1`. |
-| `11` | `SYS_GETC` | `()` -> `byte` | Blocks with local IRQs enabled until 1 byte arrives from PL011 UART0 (or redirected shell `<` input; wakes cleanly on pending fatal signals); returns `0..255`. |
+| `11` | `SYS_GETC` | `()` -> `byte` | Blocks with local IRQs enabled until 1 byte arrives from PL011 UART0 (or redirected shell `<` input; intercepts `0x03` `Ctrl+C` as `SIGINT` when a foreground job is active and wakes cleanly on pending fatal signals); returns `0..255`. |
 | `12` | `SYS_CREATE` | `(path_ptr, flags)` -> `fd \| -1` | **(v1.1)** Validates `/disk/<name>` inside `[arena_base, arena_end)` and RW formatted `TalosDiskFS`; creates or truncates `<name>` (`flags != 0` sets `EXEC`), advances the slot's generation counter (invalidating pre-existing FDs to the truncated entry), allocates lowest free per-TCB FD `0..3` as writable, and returns `fd` or `-1`. |
 | `13` | `SYS_FD_WRITE` | `(fd, buf, count)` -> `n \| -1` | **(v1.1 / v1.2)** Validates writable `FD_DISK_RW` (matching slot generation) or `FD_PIPE_WR` `fd` in `0..3`, `buf` in `[arena_base, arena_end - 1]` (even when `count == 0`), `count <= 4096`, and `[buf, buf + count)` within `[arena_base, arena_end)`; on `FD_PIPE_WR` returns `-1` (`EPIPE`) when `readers == 0` or sleeps while full (`512` bytes); returns bytes written or `-1`. |
 | `14` | `SYS_UNLINK` | `(path_ptr)` -> `0 \| -1` | **(v1.1)** Validates `/disk/<name>` inside `[arena_base, arena_end)`, frees the `TalosDiskFS` directory entry and extent bitmap bits, advances the slot's generation counter so any stale open FDs permanently return `-1` even if the slot is reused, and returns `0` or `-1`. |
